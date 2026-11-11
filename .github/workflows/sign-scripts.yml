@@ -1,0 +1,76 @@
+name: sign-scripts-pilot
+
+# Pilot, non-prod. Uses a throwaway test certificate. Nothing here is enforced on any endpoint.
+# Before any real certificate is used: pin each action below to a full commit SHA.
+
+on:
+  pull_request:
+    paths: ['scripts/**', 'tools/**', 'tests/**', '.github/workflows/**']
+  push:
+    branches: [main]
+    paths: ['scripts/**', 'tools/**', 'tests/**', '.github/workflows/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run tests
+        shell: powershell
+        run: |
+          # Pester 5 only: Pester 6 changes mock behaviour and these tests have not been written for it.
+          $mod = Get-Module -ListAvailable Pester | Where-Object { $_.Version.Major -eq 5 } | Sort-Object Version -Descending | Select-Object -First 1
+          if (-not $mod) { throw 'Pester 5 is not installed on this runner. Not using any other major version.' }
+          Import-Module $mod
+          $result = Invoke-Pester -Path tests -PassThru
+          if ($null -eq $result -or $result.TotalCount -eq 0) { throw 'Pester ran zero tests.' }
+          # A test file that fails to load counts as a failed container, not a failed test, so check the overall result too.
+          if ($result.FailedCount -gt 0 -or $result.FailedContainersCount -gt 0 -or $result.Result -ne 'Passed') { throw "Tests did not pass: $($result.FailedCount) failed, $($result.FailedContainersCount) container(s) failed to run, result $($result.Result)." }
+
+  # The "if" below is only as strong as this workflow file, and a branch can carry its own copy of the
+  # file with the "if" removed. Before any real certificate is used, signing must move to a GitHub
+  # environment limited to the main branch, with a required reviewer, and the signing identity must only
+  # trust that environment.
+  sign:
+    needs: test
+    # Only the reviewed main branch is ever signed, including when the run is started by hand.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Sign scripts with the throwaway certificate
+        id: sign
+        shell: powershell
+        run: |
+          $result = @(.\tools\Invoke-ScriptSigning.ps1 -SourcePath scripts -OutputPath out) | Select-Object -Last 1
+          if ($null -eq $result -or $result.SignerThumbprint -notmatch '^[0-9A-Fa-f]{40}$') { throw 'The signing step did not return a signer thumbprint.' }
+          # ASCII on purpose: Windows PowerShell 5.1 writes a byte order mark with utf8, which breaks the first line.
+          "thumbprint=$($result.SignerThumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
+
+      # Integrity check against the report. The thumbprint comes from the signing step above, not from the
+      # artifact, so swapping files in out\ cannot change what is expected. It still does not say who the
+      # certificate belongs to; that needs a certificate pinned outside this job (a later step). The
+      # certificate is never trusted here, so -AllowUntrustedChain is required.
+      - name: Check the signed copies against the signing report
+        shell: powershell
+        env:
+          SIGNER_THUMBPRINT: ${{ steps.sign.outputs.thumbprint }}
+        run: |
+          .\tools\Test-SignedScripts.ps1 -Path out\signed -ManifestPath out\signing-report.json -ExpectedThumbprint $env:SIGNER_THUMBPRINT -AllowUntrustedChain
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-scripts-pilot
+          path: out/
+          include-hidden-files: true
+          retention-days: 7

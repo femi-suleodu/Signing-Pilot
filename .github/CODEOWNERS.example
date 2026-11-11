@@ -1,0 +1,11 @@
+# Example only. Copy to .github/CODEOWNERS in the destination repo and replace the placeholder handles.
+# Pair it with branch protection on main: require review from code owners, one approval minimum.
+# Everything that decides what gets signed, or how, needs a code owner to approve it. Later lines win,
+# so the default owner comes first.
+
+*                @EXAMPLE-ORG/signing-owners
+/scripts/        @EXAMPLE-ORG/script-reviewers
+/tools/          @EXAMPLE-ORG/signing-owners
+/tests/          @EXAMPLE-ORG/signing-owners
+/.github/        @EXAMPLE-ORG/signing-owners
+/.gitattributes  @EXAMPLE-ORG/signing-owners
