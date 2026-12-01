@@ -1,11 +1,22 @@
 # Example only. Copy to .github/CODEOWNERS in the destination repo and replace the placeholder handles.
-# Pair it with branch protection on main: require review from code owners, one approval minimum.
-# Everything that decides what gets signed, or how, needs a code owner to approve it. Later lines win,
-# so the default owner comes first.
+# Everything that decides what gets signed, or how it is checked, needs a signing owner to approve it.
+# Later lines win, so the default owner comes first and the .gitattributes line, which applies to every
+# folder, comes last.
+#
+# This file does nothing by itself. It is a gate only when the repository also has the two rulesets on main
+# that the README lists under "Repository Settings":
+#   - protect-main: require a pull request, one approval, review from code owners, dismiss stale approvals,
+#     approval of the most recent push, no force pushes or deletions, an empty bypass list, never paused
+#   - required-checks: only the status checks "test" and "intake" (source GitHub Actions), with "require
+#     branches to be up to date before merging"; an admin pauses this one, and only this one, to merge a
+#     reviewed change to the tooling
+# Add a second team to a line only if either team may approve on its own; one line means any one owner on it
+# is enough.
 
-*                @EXAMPLE-ORG/signing-owners
-/scripts/        @EXAMPLE-ORG/script-reviewers
-/tools/          @EXAMPLE-ORG/signing-owners
-/tests/          @EXAMPLE-ORG/signing-owners
-/.github/        @EXAMPLE-ORG/signing-owners
-/.gitattributes  @EXAMPLE-ORG/signing-owners
+*                       @EXAMPLE-ORG/signing-owners
+/scripts/               @EXAMPLE-ORG/signing-owners
+/tools/                 @EXAMPLE-ORG/signing-owners
+/tests/                 @EXAMPLE-ORG/signing-owners
+/.github/               @EXAMPLE-ORG/signing-owners
+/.gitattributes         @EXAMPLE-ORG/signing-owners
+**/.gitattributes       @EXAMPLE-ORG/signing-owners

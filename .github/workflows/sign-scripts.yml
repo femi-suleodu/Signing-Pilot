@@ -1,14 +1,16 @@
 name: sign-scripts-pilot
 
 # Pilot, non-prod. Uses a throwaway test certificate. Nothing here is enforced on any endpoint.
-# Before any real certificate is used: pin each action below to a full commit SHA.
+# Before any real certificate is used: pin each action below to a full commit SHA and move signing
+# into a GitHub environment restricted to main with a required reviewer.
 
 on:
   pull_request:
-    paths: ['scripts/**', 'tools/**', 'tests/**', '.github/workflows/**']
+    # "edited" is here so the intake check runs again when the owner fills in or ticks the description.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
-    paths: ['scripts/**', 'tools/**', 'tests/**', '.github/workflows/**']
+    paths: ['scripts/**', 'tools/**', 'tests/**', '.github/workflows/**', '.gitattributes', '**/.gitattributes']
   workflow_dispatch:
 
 permissions:
@@ -17,12 +19,13 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Run tests
+      - name: Run Pester tests on Windows PowerShell 5.1
         shell: powershell
         run: |
           # Pester 5 only: Pester 6 changes mock behaviour and these tests have not been written for it.
@@ -31,22 +34,130 @@ jobs:
           Import-Module $mod
           $result = Invoke-Pester -Path tests -PassThru
           if ($null -eq $result -or $result.TotalCount -eq 0) { throw 'Pester ran zero tests.' }
-          # A test file that fails to load counts as a failed container, not a failed test, so check the overall result too.
-          if ($result.FailedCount -gt 0 -or $result.FailedContainersCount -gt 0 -or $result.Result -ne 'Passed') { throw "Tests did not pass: $($result.FailedCount) failed, $($result.FailedContainersCount) container(s) failed to run, result $($result.Result)." }
+          if ($result.FailedCount -gt 0 -or $result.FailedContainersCount -gt 0 -or $result.Result -ne 'Passed') { throw "Tests did not pass on 5.1: $($result.FailedCount) failed, $($result.FailedContainersCount) container(s) failed to run, result $($result.Result)." }
 
-  # The "if" below is only as strong as this workflow file, and a branch can carry its own copy of the
-  # file with the "if" removed. Before any real certificate is used, signing must move to a GitHub
-  # environment limited to the main branch, with a required reviewer, and the signing identity must only
-  # trust that environment.
+      - name: Run Pester tests on PowerShell 7
+        shell: pwsh
+        run: |
+          $mod = Get-Module -ListAvailable Pester | Where-Object { $_.Version.Major -eq 5 } | Sort-Object Version -Descending | Select-Object -First 1
+          if (-not $mod) { throw 'Pester 5 is not installed on this runner for PowerShell 7.' }
+          Import-Module $mod
+          $result = Invoke-Pester -Path tests -PassThru
+          if ($null -eq $result -or $result.TotalCount -eq 0) { throw 'Pester ran zero tests on PowerShell 7.' }
+          if ($result.FailedCount -gt 0 -or $result.FailedContainersCount -gt 0 -or $result.Result -ne 'Passed') { throw "Tests did not pass on PowerShell 7: $($result.FailedCount) failed, $($result.FailedContainersCount) container(s) failed to run, result $($result.Result)." }
+
+      - name: Validate repository scripts and signing dry run
+        shell: powershell
+        run: |
+          $scriptFiles = @(Get-ChildItem -LiteralPath scripts -Recurse -File -Force | Where-Object { $_.Extension -in @('.ps1', '.psm1', '.psd1', '.ps1xml') })
+          if ($scriptFiles.Count -eq 0) { throw 'No signable files found under scripts/.' }
+          foreach ($f in $scriptFiles) {
+            if ($f.Extension -eq '.ps1xml') {
+              [void]([xml](Get-Content -LiteralPath $f.FullName -Raw))
+            }
+            else {
+              $tok = $null; $errs = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tok, [ref]$errs)
+              if ($errs.Count -gt 0) { throw "Syntax error in $($f.FullName): $($errs[0].Message)" }
+            }
+          }
+          $dryOut = Join-Path ([IO.Path]::GetTempPath()) ('pilot-dryrun-' + [guid]::NewGuid().ToString('N'))
+          .\tools\Invoke-ScriptSigning.ps1 -SourcePath scripts -OutputPath $dryOut -WhatIf | Out-Null
+
+  # Intake checks on the scripts a pull request adds or changes. Reads and checks text only: it never runs a
+  # script, signs nothing and writes nothing to the repository. The owner details come from the pull request
+  # description (.github/pull_request_template.md) and the request ID is the pull request number.
+  #
+  # This only works as a check if the repository makes it one: "intake" and "test" must be required status
+  # checks on main, with "require branches to be up to date", and code owners must cover this file, tools/,
+  # tests/, scripts/ and every .gitattributes (see the README). Without those settings it is advice only.
+  #
+  # The tools are taken from a second checkout of the base commit (.intake-base), not from the pull request,
+  # and they fail the check when a pull request changes tools/, tests/, .github/ or a .gitattributes file.
+  # But a pull request runs its own copy of THIS file, so a pull request that edits it can weaken or remove
+  # this job, and a green "intake" on a pull request that touches .github/ means nothing. The code owners must
+  # review any change here. A lasting fix is an organization rule that requires a workflow to pass, or a
+  # separate intake workflow that runs from the base branch and only reads pull request files as data.
+  intake:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    # A new edit of the description cancels the older run, so the check always reflects the latest text.
+    concurrency:
+      group: intake-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Two commits, so the merge commit can be compared with the branch it merges into.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          # The tools that judge the pull request come from the base branch, not from the pull request.
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .intake-base
+          persist-credentials: false
+
+      - name: Check the changed scripts
+        shell: powershell
+        env:
+          # The description is typed by a person. It reaches the script as data through the environment and is
+          # never placed inside the command text.
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          $intake = Join-Path (Get-Location).Path '.intake-base\tools\Invoke-PullRequestIntake.ps1'
+          if (-not (Test-Path -LiteralPath $intake)) { throw 'The base branch has no intake tool yet, so this pull request cannot be checked. A signing owner reviews the pull request that adds it.' }
+          # No renames and no deletes; type changes and symlinks stay in the list, with their file modes.
+          # Windows PowerShell 5.1 turns a native command's stderr into an error under 'Stop', so git runs under 'Continue'
+          # and only its exit code decides.
+          $ErrorActionPreference = 'Continue'
+          $raw = @(git -c core.quotepath=off diff --raw --no-abbrev --no-renames --diff-filter=d 'HEAD^1' HEAD)
+          $gitExit = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($gitExit -ne 0) { throw 'Could not list the files this pull request changes.' }
+          & $intake -RepoRoot (Get-Location).Path -GitRawDiff $raw -PullRequestNumber ([int]$env:PR_NUMBER) -PullRequestBody $env:PR_BODY -PullRequestAuthor $env:PR_AUTHOR -SummaryPath $env:GITHUB_STEP_SUMMARY
+
+  # Signing is limited to main by the "if" below, but the "if" is only as strong as this workflow file: a pull
+  # request or a branch can carry its own copy of the file with the "if" removed, and that copy would sign with
+  # the throwaway certificate and upload an artifact. Nothing inside a workflow file can prevent that. What
+  # prevents it, before any real key exists, is a GitHub environment limited to the main branch that holds the
+  # only way to the key (an OIDC federated credential whose subject names that environment), with a required
+  # reviewer. A branch run is refused that environment, so it cannot get the key even if it drops the "if".
+  # Until then the artifact from a pull request run is not a release copy: use only the run on main.
   sign:
     needs: test
-    # Only the reviewed main branch is ever signed, including when the run is started by hand.
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: windows-latest
+    timeout-minutes: 10
+    concurrency:
+      group: sign-main
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      # The intake only saw what each pull request changed, in its own merge preview. This runs the content
+      # checks (secrets, syntax, signature block, byte order mark) over everything that is about to be signed.
+      - name: Check every script under scripts before signing
+        shell: powershell
+        run: |
+          $root = (Get-Location).Path
+          $files = @(Get-ChildItem -LiteralPath scripts -Recurse -File -Force | Where-Object { $_.Extension -in @('.ps1', '.psm1', '.psd1', '.ps1xml') })
+          if ($files.Count -eq 0) { throw 'No signable files found under scripts/.' }
+          $failed = @()
+          foreach ($f in $files) {
+            $rel = $f.FullName.Substring($root.Length + 1) -replace '\\', '/'
+            try {
+              .\tools\Submit-SigningRequest.ps1 -InPlace -InputFile $f.FullName -ScriptsRoot scripts -Owner 'content check' -RequestId 'sign-check' -Purpose 'content check before signing' -WarningAction SilentlyContinue | Out-Null
+            }
+            catch { $failed += "${rel}: $($_.Exception.Message)" }
+          }
+          if ($failed.Count -gt 0) { throw ("Content checks failed before signing:`n" + ($failed -join "`n")) }
 
       - name: Sign scripts with the throwaway certificate
         id: sign
@@ -68,9 +179,30 @@ jobs:
         run: |
           .\tools\Test-SignedScripts.ps1 -Path out\signed -ManifestPath out\signing-report.json -ExpectedThumbprint $env:SIGNER_THUMBPRINT -AllowUntrustedChain
 
+      - name: Write job summary
+        shell: powershell
+        run: |
+          $rep = Get-Content -LiteralPath out\signing-report.json -Raw | ConvertFrom-Json
+          $lines = @(
+            '### Signing Pilot Summary (Throwaway Certificate)',
+            '',
+            "- **Commit:** ``$($rep.sourceCommit)``",
+            "- **Ref:** ``$($rep.sourceRef)``",
+            "- **Signer Thumbprint:** ``$($rep.signerThumbprint)``",
+            "- **Generated (UTC):** ``$($rep.generatedUtc)``",
+            '',
+            '| Script | Source SHA-256 | Signed SHA-256 | Status At Signing |',
+            '|---|---|---|---|'
+          )
+          foreach ($f in @($rep.files)) {
+            $lines += "| ``$($f.path)`` | ``$($f.sourceSha256)`` | ``$($f.signedSha256)`` | ``$($f.statusAtSigning)`` |"
+          }
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
       - uses: actions/upload-artifact@v4
         with:
           name: signed-scripts-pilot
           path: out/
+          # Hidden files are signed and checked, so they must be uploaded too, or the artifact differs from what was checked.
           include-hidden-files: true
           retention-days: 7

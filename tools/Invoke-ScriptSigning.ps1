@@ -4,10 +4,10 @@
 Signs PowerShell scripts with a throwaway test certificate. Pilot tooling, non-prod only.
 
 .DESCRIPTION
-Creates a test code-signing certificate for this run, copies *.ps1, *.psm1 and *.psd1 from -SourcePath
-into <OutputPath>\signed, signs the copies, checks every signature, exports the public certificate as
-<OutputPath>\signer.cer and writes <OutputPath>\signing-report.json. The source folder is never changed,
-so a signature always matches a reviewed commit.
+Creates a test code-signing certificate for this run, copies *.ps1, *.psm1, *.psd1 and *.ps1xml from
+-SourcePath into <OutputPath>\signed, signs the copies, checks every signature, exports the public
+certificate as <OutputPath>\signer.cer and writes <OutputPath>\signing-report.json. The source folder is
+never changed, so a signature always matches a reviewed commit.
 
 The certificate lives for two days, is not exportable, and is removed with its private key when the run
 ends. If a removal fails, a warning names the thumbprint, and the run fails. There is no way to use any
@@ -25,7 +25,8 @@ Use -WhatIf for a dry run: it lists the files that would be signed and changes n
 
 .PARAMETER SourcePath
 Folder that holds the reviewed scripts. Read only. A symlink or junction anywhere inside it is refused,
-and so is non-ASCII text saved without a byte order mark. A .git folder is skipped.
+and so is non-ASCII text saved without a byte order mark. A .git folder is skipped. A drive or share root
+(such as C:\) is refused.
 
 .PARAMETER OutputPath
 Folder for the signed copies, the public certificate and the report. Must not exist or must be empty.
@@ -54,7 +55,8 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 $TestSubject = 'CN=Pilot Test Signing - not for production'
-$Patterns = @('*.ps1', '*.psm1', '*.psd1')
+$Patterns = @('*.ps1', '*.psm1', '*.psd1', '*.ps1xml')
+$PlainRelPath = '\A[A-Za-z0-9._/ \[\]()-]+\z'
 $AcceptedStatuses = @('Valid', 'UnknownError', 'NotTrusted')
 $CertStore = 'Cert:\CurrentUser\My'
 
@@ -90,7 +92,13 @@ function Test-NeedsByteOrderMark {
 }
 
 # --- Resolve and check paths -------------------------------------------------------------------
-$src = (Resolve-Path -LiteralPath $SourcePath).ProviderPath.TrimEnd('\', '/')
+$srcResolved = (Resolve-Path -LiteralPath $SourcePath).ProviderPath
+# Trimming the separator off a root turns C:\ into C:, which Windows reads as the current folder on drive C.
+# A whole drive or share is never a scripts folder, so a root is refused before anything is trimmed.
+if ($srcResolved.TrimEnd('\', '/') -eq ([IO.Path]::GetPathRoot($srcResolved)).TrimEnd('\', '/')) {
+    throw 'SourcePath must not be a drive or share root. Point it at the scripts folder.'
+}
+$src = $srcResolved.TrimEnd('\', '/')
 if (-not (Test-Path -LiteralPath $src -PathType Container)) { throw "SourcePath is not a folder: $SourcePath" }
 
 $out = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
@@ -127,8 +135,13 @@ $files = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force | Where-Object 
 if ($files.Count -eq 0) { throw "No files matching $($Patterns -join ', ') under the source folder." }
 
 foreach ($f in $files) {
-    if (Test-HasReparsePoint -Item $f -Root $src) { throw "Refusing a symlink or junction in the source folder: $($f.FullName.Substring($src.Length).TrimStart('\', '/'))" }
-    if (Test-NeedsByteOrderMark -Path $f.FullName) { throw "Non-ASCII text without a byte order mark: $($f.FullName.Substring($src.Length).TrimStart('\', '/')). Save it as UTF-8 with BOM first." }
+    $rel = $f.FullName.Substring($src.Length).TrimStart('\', '/')
+    $relNorm = ($rel -replace '\\', '/')
+    if ($relNorm -cnotmatch $PlainRelPath -or $relNorm.Contains('..') -or $relNorm.StartsWith('/')) {
+        throw "Refusing a file name that is not a plain relative path: $rel"
+    }
+    if (Test-HasReparsePoint -Item $f -Root $src) { throw "Refusing a symlink or junction in the source folder: $rel" }
+    if (Test-NeedsByteOrderMark -Path $f.FullName) { throw "Non-ASCII text without a byte order mark: $rel. Save it as UTF-8 with BOM first." }
 }
 
 if (-not $PSCmdlet.ShouldProcess("$($files.Count) file(s) under the source folder", "Sign into $signedDir")) {
@@ -201,16 +214,17 @@ if ($cleanupFailed) {
     throw "Certificate cleanup failed for $thumbprint. The signed copies are complete but no report was written; see the warning."
 }
 
-# Last step, success only: a failed run has no report.
-[pscustomobject][ordered]@{
+# Last step, success only: a failed run has no report. UTF8 without BOM keeps 5.1 and 7 identical.
+$reportJson = [pscustomobject][ordered]@{
     tool             = 'Invoke-ScriptSigning'
     generatedUtc     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     sourceCommit     = $env:GITHUB_SHA
     sourceRef        = $env:GITHUB_REF
     signerThumbprint = $thumbprint
     signerSubject    = $subject
-    files            = $entries
-} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+    files            = @($entries)
+} | ConvertTo-Json -Depth 5
+[IO.File]::WriteAllText($reportPath, $reportJson, (New-Object System.Text.UTF8Encoding($false)))
 
 [pscustomobject]@{
     SignedCount      = $entries.Count

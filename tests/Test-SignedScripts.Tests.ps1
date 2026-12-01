@@ -100,13 +100,13 @@ Describe 'Test-SignedScripts with real unsigned files' {
         Assert-That ($r.Error -like '*does not match*') "unexpected: $($r.Error)"
     }
 
-    It 'fails for a missing folder, and for a folder with no .ps1, .psm1 or .psd1 files' {
+    It 'fails for a missing folder, and for a folder with no .ps1, .psm1, .psd1 or .ps1xml files' {
         $case = New-Case 'u-none'
         [void](Write-Fixture $case 'readme.txt')
         $r1 = Invoke-Tool @{ Path = (Join-Path $case 'missing') }
         Assert-That ($null -ne $r1.Error) 'missing folder accepted'
         $r2 = Invoke-Tool @{ Path = $case }
-        Assert-That ($r2.Error -like '*No .ps1, .psm1 or .psd1*') "unexpected: $($r2.Error)"
+        Assert-That ($r2.Error -like '*No .ps1, .psm1, .psd1 or .ps1xml*') "unexpected: $($r2.Error)"
     }
 
     It 'fails closed on an unsigned .psd1 as well' {
@@ -201,7 +201,7 @@ Describe 'Test-SignedScripts with mocked signatures' {
             $p
         }
 
-        function New-QaCert {
+        function New-TestCert {
             param([string]$Subject)
             $rsa = [System.Security.Cryptography.RSA]::Create(2048)
             $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest($Subject, $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
@@ -214,9 +214,9 @@ Describe 'Test-SignedScripts with mocked signatures' {
         function Invoke-Tool {
             param([hashtable]$Params)
             # -ExpectedThumbprint is mandatory; default to the mock signer unless the test gives one.
-            if (-not $Params.ContainsKey('ExpectedThumbprint')) { $Params.ExpectedThumbprint = $global:QaCert.Thumbprint }
+            if (-not $Params.ContainsKey('ExpectedThumbprint')) { $Params.ExpectedThumbprint = $global:TestCert.Thumbprint }
             $r = @{ Output = @(); Error = $null }
-            $global:QaHostCalls = 0
+            $global:TestHostCalls = 0
             $global:LASTEXITCODE = 99
             # Collect output as it streams, so the table printed before a failure is kept.
             $lines = New-Object System.Collections.ArrayList
@@ -241,25 +241,26 @@ Describe 'Test-SignedScripts with mocked signatures' {
 
     AfterAll {
         if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
-        Remove-Variable -Scope Global -Name QaHostCalls, QaSigs, QaDefault, QaCert, QaCalls -ErrorAction SilentlyContinue
+        Remove-Variable -Scope Global -Name TestHostCalls, TestSigs, TestDefault, TestCert, TestCalls, TestListed -ErrorAction SilentlyContinue
     }
 
     BeforeEach {
-        $global:QaCert = New-QaCert 'CN=QA Mock Signer'
-        $global:QaDefault = @{ Cert = $global:QaCert; Status = 'Valid' }
-        $global:QaSigs = @{}
-        $global:QaCalls = New-Object System.Collections.ArrayList
-        $global:QaHostCalls = 0
-        Mock Write-Host { $global:QaHostCalls++ }
+        $global:TestCert = New-TestCert 'CN=Mock Signer'
+        $global:TestDefault = @{ Cert = $global:TestCert; Status = 'Valid'; TimeStamper = $null }
+        $global:TestSigs = @{}
+        $global:TestCalls = New-Object System.Collections.ArrayList
+        $global:TestHostCalls = 0
+        Mock Write-Host { $global:TestHostCalls++ }
         Mock Get-AuthenticodeSignature {
-            [void]$global:QaCalls.Add('verify:' + (Split-Path -Leaf $LiteralPath))
-            if ($FilePath) { [void]$global:QaCalls.Add('wildcard-path:verify') }
-            $e = $global:QaSigs[(Split-Path -Leaf $LiteralPath)]
-            if (-not $e) { $e = $global:QaDefault }
-            [pscustomobject]@{ SignerCertificate = $e.Cert; Status = $e.Status; StatusMessage = 'mock' }
+            [void]$global:TestCalls.Add('verify:' + (Split-Path -Leaf $LiteralPath))
+            if ($FilePath) { [void]$global:TestCalls.Add('wildcard-path:verify') }
+            $e = $global:TestSigs[(Split-Path -Leaf $LiteralPath)]
+            if (-not $e) { $e = $global:TestDefault }
+            $ts = if ($e.ContainsKey('TimeStamper')) { $e['TimeStamper'] } else { $null }
+            [pscustomobject]@{ SignerCertificate = $e.Cert; TimeStamperCertificate = $ts; Status = $e.Status; StatusMessage = 'mock' }
         }
         # Used only by the round-trip test; nothing real is created, imported or removed.
-        Mock New-SelfSignedCertificate { $global:QaCert }
+        Mock New-SelfSignedCertificate { $global:TestCert }
         Mock Export-Certificate { }
         Mock Set-AuthenticodeSignature { }
         Mock Test-Path { $true } -ParameterFilter { $LiteralPath -like 'Cert:*' }
@@ -280,7 +281,7 @@ Describe 'Test-SignedScripts with mocked signatures' {
             $case = New-Case 'm-one'
             [void](Write-Fixture $case 'a.ps1')
             [void](Write-Fixture $case 'b.ps1')
-            $global:QaSigs['b.ps1'] = @{ Cert = $null; Status = 'NotSigned' }
+            $global:TestSigs['b.ps1'] = @{ Cert = $null; Status = 'NotSigned' }
             $r = Invoke-Tool @{ Path = $case }
             Assert-That ($r.Error -like '*1 of 2*') "unexpected: $($r.Error)"
             Assert-That ($r.Host -like '*FAIL: no signature (NotSigned)*') "output: $($r.Host)"
@@ -290,8 +291,8 @@ Describe 'Test-SignedScripts with mocked signatures' {
         It 'fails when a different certificate signed the file' {
             $case = New-Case 'm-other'
             [void](Write-Fixture $case 'a.ps1')
-            $global:QaSigs['a.ps1'] = @{ Cert = (New-QaCert 'CN=Someone Else'); Status = 'Valid' }
-            $r = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:QaCert.Thumbprint }
+            $global:TestSigs['a.ps1'] = @{ Cert = (New-TestCert 'CN=Someone Else'); Status = 'Valid' }
+            $r = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:TestCert.Thumbprint }
             Assert-That ($r.Error -like '*1 of 1*') "unexpected: $($r.Error)"
             Assert-That ($r.Host -like '*signed by a different certificate*') "output: $($r.Host)"
         }
@@ -299,7 +300,7 @@ Describe 'Test-SignedScripts with mocked signatures' {
         It 'accepts a lower-case expected thumbprint' {
             $case = New-Case 'm-lower'
             [void](Write-Fixture $case 'a.ps1')
-            $r = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:QaCert.Thumbprint.ToLower() }
+            $r = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:TestCert.Thumbprint.ToLower() }
             Assert-That ($null -eq $r.Error) "error: $($r.Error)"
         }
 
@@ -307,10 +308,10 @@ Describe 'Test-SignedScripts with mocked signatures' {
             $case = New-Case 'm-untrusted'
             [void](Write-Fixture $case 'a.ps1')
             foreach ($st in @('UnknownError', 'NotTrusted')) {
-                $global:QaDefault = @{ Cert = $global:QaCert; Status = $st }
-                $r1 = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:QaCert.Thumbprint }
+                $global:TestDefault = @{ Cert = $global:TestCert; Status = $st }
+                $r1 = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:TestCert.Thumbprint }
                 Assert-That ($r1.Error -like '*1 of 1*') "$st accepted without -AllowUntrustedChain"
-                $r2 = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:QaCert.Thumbprint; AllowUntrustedChain = $true }
+                $r2 = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:TestCert.Thumbprint; AllowUntrustedChain = $true }
                 Assert-That ($null -eq $r2.Error) "$st rejected with -AllowUntrustedChain: $($r2.Error)"
             }
         }
@@ -319,8 +320,8 @@ Describe 'Test-SignedScripts with mocked signatures' {
             $case = New-Case 'm-bad'
             [void](Write-Fixture $case 'a.ps1')
             foreach ($st in @('HashMismatch', 'Incompatible', 'NotSupportedFileFormat')) {
-                $global:QaDefault = @{ Cert = $global:QaCert; Status = $st }
-                $r = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:QaCert.Thumbprint; AllowUntrustedChain = $true }
+                $global:TestDefault = @{ Cert = $global:TestCert; Status = $st }
+                $r = Invoke-Tool @{ Path = $case; ExpectedThumbprint = $global:TestCert.Thumbprint; AllowUntrustedChain = $true }
                 Assert-That ($r.Error -like '*1 of 1*') "$st was accepted"
             }
         }
@@ -329,10 +330,10 @@ Describe 'Test-SignedScripts with mocked signatures' {
             $case = New-Case 'm-psd1'
             [void](Write-Fixture $case 'a.ps1')
             [void](Write-Fixture $case 'mod.psd1')
-            $global:QaSigs['mod.psd1'] = @{ Cert = $null; Status = 'NotSigned' }
+            $global:TestSigs['mod.psd1'] = @{ Cert = $null; Status = 'NotSigned' }
             $r = Invoke-Tool @{ Path = $case }
             Assert-That ($r.Error -like '*1 of 2*') "an unsigned .psd1 passed: $($r.Error)"
-            Assert-That (@($global:QaCalls | Where-Object { $_ -like 'verify:mod.psd1' }).Count -eq 1) 'psd1 was not verified'
+            Assert-That (@($global:TestCalls | Where-Object { $_ -like 'verify:mod.psd1' }).Count -eq 1) 'psd1 was not verified'
         }
 
         It 'never calls Write-Host, and reads each file by literal path (brackets in names)' {
@@ -340,9 +341,66 @@ Describe 'Test-SignedScripts with mocked signatures' {
             [void](Write-Fixture $case 'dir [1]\a[1].ps1')
             $r = Invoke-Tool @{ Path = $case }
             Assert-That ($null -eq $r.Error) "error: $($r.Error)"
-            Assert-That ($global:QaHostCalls -eq 0) 'Write-Host was called'
-            Assert-That (@($global:QaCalls | Where-Object { $_ -like 'wildcard-path:*' }).Count -eq 0) 'a wildcard -FilePath was used'
-            Assert-That (@($global:QaCalls | Where-Object { $_ -like 'verify:a[[]1].ps1' }).Count -eq 1) ('literal path not passed: ' + ($global:QaCalls -join ','))
+            Assert-That ($global:TestHostCalls -eq 0) 'Write-Host was called'
+            Assert-That (@($global:TestCalls | Where-Object { $_ -like 'wildcard-path:*' }).Count -eq 0) 'a wildcard -FilePath was used'
+            Assert-That (@($global:TestCalls | Where-Object { $_ -like 'verify:a[[]1].ps1' }).Count -eq 1) ('literal path not passed: ' + ($global:TestCalls -join ','))
+        }
+
+        It 'enforces -RequireTimestamp when set and ignores missing timestamps when omitted' {
+            $case = New-Case 'm-ts'
+            [void](Write-Fixture $case 'a.ps1')
+            $r1 = Invoke-Tool @{ Path = $case; RequireTimestamp = $true }
+            Assert-That ($r1.Error -like '*1 of 1*') "missing timestamp accepted: $($r1.Error)"
+            Assert-That ($r1.Host -like '*missing timestamp*') "output: $($r1.Host)"
+            $global:TestDefault = @{ Cert = $global:TestCert; Status = 'Valid'; TimeStamper = (New-TestCert 'CN=Mock TSA') }
+            $r2 = Invoke-Tool @{ Path = $case; RequireTimestamp = $true }
+            Assert-That ($null -eq $r2.Error) "valid timestamp rejected: $($r2.Error)"
+        }
+
+        It 'refuses a directory junction inside the target folder' {
+            $case = New-Case 'm-jct'
+            $outside = New-Case 'm-jct-out'
+            [void](Write-Fixture $case 'a.ps1')
+            [void](Write-Fixture $outside 'hidden.cmd' 'calc')
+            $jct = Join-Path $case 'link'
+            [void](New-Item -ItemType Junction -Path $jct -Target $outside)
+            try {
+                $r = Invoke-Tool @{ Path = $case }
+                Assert-That ($r.Error -like '*symlink or junction*') "junction was not refused: $($r.Error)"
+            }
+            finally {
+                if (Test-Path -LiteralPath $jct) { [IO.Directory]::Delete($jct) }
+            }
+        }
+    }
+
+    Context 'Target folder' {
+        It 'refuses a drive root before listing anything, instead of reading it as the current folder on that drive' {
+            # Safety net: without the guard the tool would list C: (the current folder on drive C). The mock
+            # answers any listing of a bare drive or root with nothing and records it, so no drive is ever read.
+            $global:TestListed = New-Object System.Collections.ArrayList
+            Mock Get-ChildItem { [void]$global:TestListed.Add([string]@($LiteralPath)[0]) } -ParameterFilter { ([string]@($LiteralPath)[0]).TrimEnd('\', '/').Length -le 2 }
+            $drive = [IO.Path]::GetPathRoot($tmpRoot)
+            foreach ($p in @($drive, ($drive.TrimEnd('\') + '/'))) {
+                $r = Invoke-Tool @{ Path = $p }
+                Assert-That ($r.Error -like '*must not be a drive or share root*') "drive root '$p' gave: $($r.Error)"
+                Assert-That ($r.Host -notlike '*passed*') "claimed a pass for '$p'"
+            }
+            Assert-That ($global:TestListed.Count -eq 0) ('a drive was listed: ' + ($global:TestListed -join ','))
+            Assert-That ($global:TestCalls.Count -eq 0) ('signatures were read: ' + ($global:TestCalls -join ','))
+        }
+
+        It 'accepts a normal folder given with a trailing slash or backslash, and matches report paths exactly' {
+            $case = New-Case 't-slash'
+            $f1 = Write-Fixture $case 'a.ps1'
+            $f2 = Write-Fixture $case 'sub\b.psm1' 'Write-Output 2'
+            $m = Join-Path $tmpRoot ('m-' + [guid]::NewGuid().ToString('N') + '.json')
+            Write-Manifest $m @(@{ path = 'a.ps1'; hash = (Get-Sha $f1) }, @{ path = 'sub/b.psm1'; hash = (Get-Sha $f2) })
+            foreach ($p in @(($case + '\'), ($case + '/'))) {
+                $r = Invoke-Tool @{ Path = $p; ManifestPath = $m }
+                Assert-That ($null -eq $r.Error) "folder '$p' failed: $($r.Error) / $($r.Host)"
+                Assert-That ($r.Host -like '*All 2 file(s) passed.*') "output for '$p': $($r.Host)"
+            }
         }
     }
 
@@ -415,7 +473,7 @@ Describe 'Test-SignedScripts with mocked signatures' {
             $g = Write-Fixture $case 'format.ps1xml' '<Configuration/>'
             $m = Join-Path $tmpRoot ('m-' + [guid]::NewGuid().ToString('N') + '.json')
             Write-Manifest $m @(@{ path = 'a.ps1'; hash = (Get-Sha $f) }, @{ path = 'format.ps1xml'; hash = (Get-Sha $g) })
-            $global:QaSigs['format.ps1xml'] = @{ Cert = $null; Status = 'NotSigned' }
+            $global:TestSigs['format.ps1xml'] = @{ Cert = $null; Status = 'NotSigned' }
             $r = Invoke-Tool @{ Path = $case; ManifestPath = $m }
             Assert-That ($r.Error -like '*1 of 2*') "an unsigned listed file passed: $($r.Error)"
             Assert-That ($r.Host -like '*no signature*') "output: $($r.Host)"
@@ -473,24 +531,45 @@ Describe 'Test-SignedScripts with mocked signatures' {
             Assert-That ($null -ne $r.Error) 'an entry with no path was accepted'
         }
 
-        It 'still accepts plain relative keys with spaces, dots, hyphens and underscores'  {
+        It 'still accepts plain relative keys with spaces, dots, hyphens, underscores, brackets and parentheses' {
             $case = New-Case 'g-goodkeys'
-            $f1 = Write-Fixture $case 'sub dir/b-1_x.v2.ps1'
+            $f1 = Write-Fixture $case 'sub dir [1]/b-1_x (v2).ps1'
             $f2 = Write-Fixture $case 'A.ps1'
             $m = Join-Path $tmpRoot ('m-' + [guid]::NewGuid().ToString('N') + '.json')
-            Write-Manifest $m @(@{ path = 'sub dir/b-1_x.v2.ps1'; hash = (Get-Sha $f1) }, @{ path = 'A.ps1'; hash = (Get-Sha $f2) })
+            Write-Manifest $m @(@{ path = 'sub dir [1]/b-1_x (v2).ps1'; hash = (Get-Sha $f1) }, @{ path = 'A.ps1'; hash = (Get-Sha $f2) })
             $r = Invoke-Tool @{ Path = $case; ManifestPath = $m }
             Assert-That ($null -eq $r.Error) "error: $($r.Error) / $($r.Host)"
+        }
+
+        It 'fails on a mismatched signerThumbprint header, a duplicate path, or a malformed signedSha256' {
+            $case = New-Case 'g-header'
+            $f = Write-Fixture $case 'a.ps1'
+            $sha = Get-Sha $f
+            $m1 = Join-Path $tmpRoot ('m1-' + [guid]::NewGuid().ToString('N') + '.json')
+            [IO.File]::WriteAllText($m1, (@{ signerThumbprint = ('F' * 40); files = @(@{ path = 'a.ps1'; signedSha256 = $sha }) } | ConvertTo-Json -Depth 4))
+            $r1 = Invoke-Tool @{ Path = $case; ManifestPath = $m1; ExpectedThumbprint = $global:TestCert.Thumbprint }
+            Assert-That ($r1.Error -like '*signerThumbprint does not match*') "mismatched header accepted: $($r1.Error)"
+
+            $m2 = Join-Path $tmpRoot ('m2-' + [guid]::NewGuid().ToString('N') + '.json')
+            [IO.File]::WriteAllText($m2, (@{ files = @(@{ path = 'a.ps1'; signedSha256 = $sha }, @{ path = 'A.ps1'; signedSha256 = $sha }) } | ConvertTo-Json -Depth 4))
+            $r2 = Invoke-Tool @{ Path = $case; ManifestPath = $m2 }
+            Assert-That ($r2.Error -like '*duplicates an earlier path*') "duplicate path accepted: $($r2.Error)"
+
+            $m3 = Join-Path $tmpRoot ('m3-' + [guid]::NewGuid().ToString('N') + '.json')
+            [IO.File]::WriteAllText($m3, (@{ files = @(@{ path = 'a.ps1'; signedSha256 = 'not-a-sha256' }) } | ConvertTo-Json -Depth 4))
+            $r3 = Invoke-Tool @{ Path = $case; ManifestPath = $m3 }
+            Assert-That ($r3.Error -like '*valid SHA-256 hash*') "malformed SHA-256 accepted: $($r3.Error)"
         }
     }
 
     Context 'Round trip with Invoke-ScriptSigning (both mocked)' {
-        It 'a report written by Invoke-ScriptSigning verifies cleanly and a later edit is caught' {
+        It 'a report written by Invoke-ScriptSigning verifies cleanly (including .ps1xml, brackets and parentheses) and a later edit is caught' {
             $case = New-Case 'rt'
             $src = Join-Path $case 'src'
             [void](Write-Fixture $src 'a.ps1')
-            [void](Write-Fixture $src 'sub dir\b.psm1' 'Write-Output 2')
+            [void](Write-Fixture $src 'sub dir [1]\b (v2).psm1' 'Write-Output 2')
             [void](Write-Fixture $src 'mod.psd1' '@{ ModuleVersion = ''1.0'' }')
+            [void](Write-Fixture $src 'types.ps1xml' '<Types/>')
             $out = Join-Path $case 'out'
             $null = & $signPath -SourcePath $src -OutputPath $out
             $report = Get-Content -LiteralPath (Join-Path $out 'signing-report.json') -Raw | ConvertFrom-Json
@@ -498,7 +577,7 @@ Describe 'Test-SignedScripts with mocked signatures' {
             Assert-That ($null -eq $r.Error) "round trip failed: $($r.Error) / $($r.Host)"
             [IO.File]::AppendAllText((Join-Path $out 'signed\a.ps1'), "`r`n# edit")
             $r2 = Invoke-Tool @{ Path = (Join-Path $out 'signed'); ManifestPath = (Join-Path $out 'signing-report.json'); ExpectedThumbprint = $report.signerThumbprint; AllowUntrustedChain = $true }
-            Assert-That ($r2.Error -like '*1 of 3*') "edit not caught: $($r2.Error)"
+            Assert-That ($r2.Error -like '*1 of 4*') "edit not caught: $($r2.Error)"
             [void](Write-Fixture (Join-Path $out 'signed') 'smuggled.cmd' 'calc')
             $r3 = Invoke-Tool @{ Path = (Join-Path $out 'signed'); ManifestPath = (Join-Path $out 'signing-report.json'); ExpectedThumbprint = $report.signerThumbprint; AllowUntrustedChain = $true }
             Assert-That ($r3.Host -like '*smuggled.cmd*not listed in the signing report*') "a smuggled .cmd was not flagged: $($r3.Host)"

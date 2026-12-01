@@ -43,7 +43,7 @@ Describe 'Invoke-ScriptSigning' {
             $p
         }
 
-        function New-QaCert {
+        function New-TestCert {
             # In-memory only. Never added to any store.
             param([string]$Subject)
             $rsa = [System.Security.Cryptography.RSA]::Create(2048)
@@ -74,7 +74,7 @@ Describe 'Invoke-ScriptSigning' {
 
         function Test-Called {
             param([string]$Pattern)
-            @($global:QaCalls | Where-Object { $_ -like $Pattern }).Count
+            @($global:TestCalls | Where-Object { $_ -like $Pattern }).Count
         }
 
         function Get-Tree {
@@ -101,44 +101,44 @@ Describe 'Invoke-ScriptSigning' {
         if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
         Remove-Item Env:GITHUB_REF -ErrorAction SilentlyContinue
         Remove-Item Env:GITHUB_SHA -ErrorAction SilentlyContinue
-        Remove-Variable -Scope Global -Name QaCalls, QaCert, QaSigner, QaStatus, QaSignThrows, QaRemoveThrows, QaNewCertArgs, QaWarnings -ErrorAction SilentlyContinue
+        Remove-Variable -Scope Global -Name TestCalls, TestCert, TestSigner, TestStatus, TestSignThrows, TestRemoveThrows, TestNewCertArgs, TestWarnings, TestListed -ErrorAction SilentlyContinue
     }
 
     BeforeEach {
         Remove-Item Env:GITHUB_REF -ErrorAction SilentlyContinue
         Remove-Item Env:GITHUB_SHA -ErrorAction SilentlyContinue
-        $global:QaCalls = New-Object System.Collections.ArrayList
-        $global:QaStatus = 'NotTrusted'
-        $global:QaCert = New-QaCert 'CN=QA Mock Signer'
-        $global:QaSigner = $global:QaCert
-        $global:QaSignThrows = $false
-        $global:QaRemoveThrows = $false
-        $global:QaNewCertArgs = $null
-        $global:QaWarnings = New-Object System.Collections.ArrayList
+        $global:TestCalls = New-Object System.Collections.ArrayList
+        $global:TestStatus = 'NotTrusted'
+        $global:TestCert = New-TestCert 'CN=Mock Signer'
+        $global:TestSigner = $global:TestCert
+        $global:TestSignThrows = $false
+        $global:TestRemoveThrows = $false
+        $global:TestNewCertArgs = $null
+        $global:TestWarnings = New-Object System.Collections.ArrayList
 
-        Mock Write-Warning { [void]$global:QaWarnings.Add([string]$Message) }
+        Mock Write-Warning { [void]$global:TestWarnings.Add([string]$Message) }
         Mock New-SelfSignedCertificate {
-            [void]$global:QaCalls.Add('newcert')
-            $global:QaNewCertArgs = @{ Subject = $Subject; NotAfter = $NotAfter; Store = $CertStoreLocation; Export = $KeyExportPolicy }
-            $global:QaCert
+            [void]$global:TestCalls.Add('newcert')
+            $global:TestNewCertArgs = @{ Subject = $Subject; NotAfter = $NotAfter; Store = $CertStoreLocation; Export = $KeyExportPolicy }
+            $global:TestCert
         }
-        Mock Export-Certificate { [void]$global:QaCalls.Add('export') }
-        Mock Import-Certificate { [void]$global:QaCalls.Add("import:$CertStoreLocation") }
+        Mock Export-Certificate { [void]$global:TestCalls.Add('export') }
+        Mock Import-Certificate { [void]$global:TestCalls.Add("import:$CertStoreLocation") }
         Mock Set-AuthenticodeSignature {
-            [void]$global:QaCalls.Add('sign:' + (Split-Path -Leaf $LiteralPath))
-            if ($FilePath) { [void]$global:QaCalls.Add('wildcard-path:sign') }
-            if ($global:QaSignThrows) { throw 'mock sign failure' }
+            [void]$global:TestCalls.Add('sign:' + (Split-Path -Leaf $LiteralPath))
+            if ($FilePath) { [void]$global:TestCalls.Add('wildcard-path:sign') }
+            if ($global:TestSignThrows) { throw 'mock sign failure' }
         }
         Mock Get-AuthenticodeSignature {
-            [void]$global:QaCalls.Add('verify')
-            if ($FilePath) { [void]$global:QaCalls.Add('wildcard-path:verify') }
-            [pscustomobject]@{ SignerCertificate = $global:QaSigner; Status = $global:QaStatus; StatusMessage = 'mock' }
+            [void]$global:TestCalls.Add('verify')
+            if ($FilePath) { [void]$global:TestCalls.Add('wildcard-path:verify') }
+            [pscustomobject]@{ SignerCertificate = $global:TestSigner; Status = $global:TestStatus; StatusMessage = 'mock' }
         }
         Mock Test-Path { $true } -ParameterFilter { $LiteralPath -like 'Cert:*' }
         Mock Remove-Item {
-            [void]$global:QaCalls.Add("remove:$LiteralPath")
-            if ($DeleteKey) { [void]$global:QaCalls.Add("deletekey:$LiteralPath") }
-            if ($global:QaRemoveThrows) { throw 'mock remove failure' }
+            [void]$global:TestCalls.Add("remove:$LiteralPath")
+            if ($DeleteKey) { [void]$global:TestCalls.Add("deletekey:$LiteralPath") }
+            if ($global:TestRemoveThrows) { throw 'mock remove failure' }
         } -ParameterFilter { $LiteralPath -like 'Cert:*' }
     }
 
@@ -202,7 +202,7 @@ Describe 'Invoke-ScriptSigning' {
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($null -eq $r.Error) "error: $($r.Error)"
-            Assert-That ($global:QaNewCertArgs.Subject -eq 'CN=Pilot Test Signing - not for production') "subject passed: $($global:QaNewCertArgs.Subject)"
+            Assert-That ($global:TestNewCertArgs.Subject -eq 'CN=Pilot Test Signing - not for production') "subject passed: $($global:TestNewCertArgs.Subject)"
         }
     }
 
@@ -291,6 +291,35 @@ Describe 'Invoke-ScriptSigning' {
             }
         }
 
+        It 'refuses a drive root as the source folder before listing anything, instead of reading it as the current folder on that drive' {
+            # Safety net: without the guard the tool would list C: (the current folder on drive C). The mock
+            # answers any listing of a bare drive or root with nothing and records it, so no drive is ever read.
+            $global:TestListed = New-Object System.Collections.ArrayList
+            Mock Get-ChildItem { [void]$global:TestListed.Add([string]@($LiteralPath)[0]) } -ParameterFilter { ([string]@($LiteralPath)[0]).TrimEnd('\', '/').Length -le 2 }
+            $case = New-Case 'p-srcroot'
+            [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
+            $drive = [IO.Path]::GetPathRoot($case)
+            foreach ($s in @($drive, ($drive.TrimEnd('\') + '/'))) {
+                $r = Invoke-Tool @{ SourcePath = $s; OutputPath = (Join-Path $case 'out'); WhatIf = $true }
+                Assert-That ($r.Error -like '*must not be a drive or share root*') "drive root '$s' as the source gave: $($r.Error)"
+            }
+            Assert-That ($global:TestListed.Count -eq 0) ('a drive was listed: ' + ($global:TestListed -join ','))
+            Assert-That ($global:TestCalls.Count -eq 0) ('commands called: ' + ($global:TestCalls -join ','))
+        }
+
+        It 'accepts a normal source folder given with a trailing slash or backslash, with correct relative paths' {
+            $case = New-Case 'p-srcslash'
+            $src = Join-Path $case 'src'
+            [void](Write-Fixture $src 'a.ps1')
+            [void](Write-Fixture $src 'sub\b.ps1')
+            foreach ($s in @(($src + '\'), ($src + '/'))) {
+                $r = Invoke-Tool @{ SourcePath = $s; OutputPath = (Join-Path $case 'out'); WhatIf = $true }
+                Assert-That ($null -eq $r.Error) "source '$s' refused: $($r.Error)"
+                $lines = @($r.Output) -join '|'
+                Assert-That ($lines -eq 'Would sign: a.ps1|Would sign: sub\b.ps1') "unexpected listing for '$s': $lines"
+            }
+        }
+
         It 'allows a sibling folder whose name starts with the source name' {
             $case = New-Case 'p-sibling'
             [void](Write-Fixture (Join-Path $case 'scripts') 'a.ps1')
@@ -328,8 +357,8 @@ Describe 'Invoke-ScriptSigning' {
             [void](Write-Fixture (Join-Path $case 'src') 'dir [1]\a[1].ps1')
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($null -eq $r.Error) "error: $($r.Error)"
-            Assert-That ((Test-Called 'wildcard-path:*') -eq 0) ('a wildcard -FilePath was used: ' + ($global:QaCalls -join ','))
-            Assert-That ((Test-Called 'sign:a[[]1].ps1') -eq 1) ('signing did not get the literal path: ' + ($global:QaCalls -join ','))
+            Assert-That ((Test-Called 'wildcard-path:*') -eq 0) ('a wildcard -FilePath was used: ' + ($global:TestCalls -join ','))
+            Assert-That ((Test-Called 'sign:a[[]1].ps1') -eq 1) ('signing did not get the literal path: ' + ($global:TestCalls -join ','))
         }
     }
 
@@ -341,23 +370,40 @@ Describe 'Invoke-ScriptSigning' {
             Assert-That ($r.Error -like 'No files matching*') "unexpected error: $($r.Error)"
         }
 
-        It 'finds nested .ps1, .psm1 and .psd1 files, skips other types and skips .git' {
+        It 'finds nested .ps1, .psm1, .psd1 and .ps1xml files, skips other types and skips .git' {
             $case = New-Case 'f-nested'
             $src = Join-Path $case 'src'
             [void](Write-Fixture $src 'a.ps1')
             [void](Write-Fixture $src 'sub\deep\b.psm1')
             [void](Write-Fixture $src 'notes.txt')
+            [void](Write-Fixture $src 'helper.cmd')
             [void](Write-Fixture $src 'data.psd1')
-            [void](Write-Fixture $src 'x.ps1xml')
+            [void](Write-Fixture $src 'x.ps1xml' '<Configuration/>')
             [void](Write-Fixture $src '.git\hooks\x.ps1')
             $r = Invoke-Tool (& $okParams $case @{ WhatIf = $true })
             $lines = @($r.Output) -join '|'
             Assert-That ($lines -like '*Would sign: a.ps1*') "a.ps1 missing: $lines"
             Assert-That ($lines -like '*Would sign: sub\deep\b.psm1*') "nested file missing: $lines"
             Assert-That ($lines -like '*Would sign: data.psd1*') "a .psd1 is not signed: $lines"
+            Assert-That ($lines -like '*Would sign: x.ps1xml*') "a .ps1xml is not signed: $lines"
             Assert-That ($lines -notlike '*notes.txt*') "unexpected file listed: $lines"
-            Assert-That ($lines -notlike '*ps1xml*') "unexpected file listed: $lines"
+            Assert-That ($lines -notlike '*helper.cmd*') "unexpected file listed: $lines"
             Assert-That ($lines -notlike '*.git*') ".git content listed: $lines"
+        }
+
+        It 'refuses source file names that Test-SignedScripts manifest validation would reject, while allowing brackets and parentheses' {
+            $case1 = New-Case 'f-badname'
+            [void](Write-Fixture (Join-Path $case1 'src') 'a..b.ps1')
+            $r1 = Invoke-Tool (& $okParams $case1 @{ WhatIf = $true })
+            Assert-That ($r1.Error -like '*not a plain relative path*') "double-dot name accepted: $($r1.Error)"
+            $case2 = New-Case 'f-badname2'
+            [void](Write-Fixture (Join-Path $case2 'src') 'x$y.ps1')
+            $r2 = Invoke-Tool (& $okParams $case2 @{ WhatIf = $true })
+            Assert-That ($r2.Error -like '*not a plain relative path*') "dollar sign name accepted: $($r2.Error)"
+            $case3 = New-Case 'f-parens'
+            [void](Write-Fixture (Join-Path $case3 'src') 'Get-Report (v2).ps1')
+            $r3 = Invoke-Tool (& $okParams $case3 @{ WhatIf = $true })
+            Assert-That ($null -eq $r3.Error) "parentheses rejected: $($r3.Error)"
         }
 
         It 'refuses non-ASCII text saved without a byte order mark' {
@@ -462,7 +508,7 @@ Describe 'Invoke-ScriptSigning' {
             Assert-That ($null -eq $r.Error) "error: $($r.Error)"
             Assert-That ($before -eq $after) 'folder tree changed during -WhatIf'
             Assert-That (-not (Test-Path -LiteralPath (Join-Path $case 'out'))) 'output folder was created'
-            Assert-That ($global:QaCalls.Count -eq 0) ("commands called during -WhatIf: " + ($global:QaCalls -join ','))
+            Assert-That ($global:TestCalls.Count -eq 0) ("commands called during -WhatIf: " + ($global:TestCalls -join ','))
             Assert-That (@($r.Output).Count -eq 2) "expected 2 'Would sign' lines, got $(@($r.Output).Count)"
         }
 
@@ -491,9 +537,9 @@ Describe 'Invoke-ScriptSigning' {
             [void](Write-Fixture $src 'sub\b.psm1')
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($null -eq $r.Error) "error: $($r.Error)"
-            Assert-That ($global:QaNewCertArgs.Store -eq 'Cert:\CurrentUser\My') 'wrong store for the throwaway certificate'
-            Assert-That ([string]$global:QaNewCertArgs.Export -eq 'NonExportable') 'throwaway key is exportable'
-            $days = ($global:QaNewCertArgs.NotAfter - (Get-Date)).TotalDays
+            Assert-That ($global:TestNewCertArgs.Store -eq 'Cert:\CurrentUser\My') 'wrong store for the throwaway certificate'
+            Assert-That ([string]$global:TestNewCertArgs.Export -eq 'NonExportable') 'throwaway key is exportable'
+            $days = ($global:TestNewCertArgs.NotAfter - (Get-Date)).TotalDays
             Assert-That ($days -gt 1.9 -and $days -lt 2.1) "unexpected lifetime: $days days"
             Assert-That ((Test-Called 'sign:*') -eq 2) 'expected two files signed'
             Assert-That ((Test-Called 'verify') -eq 2) 'expected two verifications'
@@ -501,7 +547,7 @@ Describe 'Invoke-ScriptSigning' {
             Assert-That ((Test-Called 'import:*') -eq 0) 'a certificate was imported (trusted)'
             $summary = $r.Output | Where-Object { $_ -is [pscustomobject] -or $_.GetType().Name -eq 'PSCustomObject' } | Select-Object -Last 1
             Assert-That ($summary.SignedCount -eq 2) 'summary SignedCount wrong'
-            Assert-That ($summary.SignerThumbprint -eq $global:QaCert.Thumbprint) 'summary thumbprint wrong'
+            Assert-That ($summary.SignerThumbprint -eq $global:TestCert.Thumbprint) 'summary thumbprint wrong'
         }
 
         It 'writes a JSON report with exactly the agreed fields, relative forward-slash paths and no absolute paths or names' {
@@ -524,18 +570,21 @@ Describe 'Invoke-ScriptSigning' {
             }
             Assert-That ($rep.sourceCommit -eq '0123456789abcdef0123456789abcdef01234567') 'sourceCommit not recorded'
             Assert-That ($rep.sourceRef -eq 'refs/heads/main') "sourceRef was '$($rep.sourceRef)'"
-            Assert-That ($rep.signerThumbprint -eq $global:QaCert.Thumbprint) 'signerThumbprint wrong'
+            Assert-That ($rep.signerThumbprint -eq $global:TestCert.Thumbprint) 'signerThumbprint wrong'
             $paths = @($rep.files | ForEach-Object { $_.path })
             Assert-That (($paths -contains 'a.ps1') -and ($paths -contains 'sub/b.psm1')) "paths: $($paths -join ',')"
             Assert-That ($raw -notmatch '[A-Za-z]:\\\\|[A-Za-z]:/') 'report holds a drive-letter path'
             Assert-That ($raw -notlike "*$($env:USERNAME)*") 'report holds the user name'
             Assert-That ($raw -notlike "*$($env:COMPUTERNAME)*") 'report holds the computer name'
             Assert-That ($raw -notlike "*$case*") 'report holds the fixture path'
+            $reportBytes = [IO.File]::ReadAllBytes((Join-Path $case 'out\signing-report.json'))
+            $hasBom = ($reportBytes.Length -ge 3 -and $reportBytes[0] -eq 0xEF -and $reportBytes[1] -eq 0xBB -and $reportBytes[2] -eq 0xBF)
+            Assert-That (-not $hasBom) 'signing-report.json should be UTF-8 without a byte order mark'
             foreach ($e in $rep.files) { Assert-That ($e.sourceSha256 -match '^[0-9A-F]{64}$' -and $e.signedSha256 -match '^[0-9A-F]{64}$') 'bad hash format' }
         }
 
         It 'records each file as statusAtSigning, and not as a bare status that reads like a lasting verdict' {
-            $global:QaStatus = 'NotTrusted'
+            $global:TestStatus = 'NotTrusted'
             $case = New-Case 'r-status'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
             $r = Invoke-Tool (& $okParams $case @{})
@@ -621,7 +670,7 @@ Describe 'Invoke-ScriptSigning' {
     Context 'Signature checks (mocked)' {
         It 'accepts Valid, UnknownError and NotTrusted when the signer is the certificate that was made' {
             foreach ($st in @('Valid', 'UnknownError', 'NotTrusted')) {
-                $global:QaStatus = $st
+                $global:TestStatus = $st
                 $case = New-Case 's-ok'
                 [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
                 $r = Invoke-Tool (& $okParams $case @{})
@@ -631,7 +680,7 @@ Describe 'Invoke-ScriptSigning' {
 
         It 'throws on any other status, such as HashMismatch, NotSigned or Incompatible' {
             foreach ($st in @('HashMismatch', 'NotSigned', 'Incompatible', 'NotSupportedFileFormat')) {
-                $global:QaStatus = $st
+                $global:TestStatus = $st
                 $case = New-Case 's-hash'
                 [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
                 $r = Invoke-Tool (& $okParams $case @{})
@@ -643,8 +692,8 @@ Describe 'Invoke-ScriptSigning' {
         It 'throws when the signer on the file is not the certificate that was made, even with an accepted status' {
             $case = New-Case 's-other'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
-            $global:QaStatus = 'Valid'
-            $global:QaSigner = New-QaCert 'CN=Someone Else'
+            $global:TestStatus = 'Valid'
+            $global:TestSigner = New-TestCert 'CN=Someone Else'
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($r.Error -like 'Signature check failed*') "unexpected: $($r.Error)"
         }
@@ -652,7 +701,7 @@ Describe 'Invoke-ScriptSigning' {
         It 'throws when the file has no signer certificate' {
             $case = New-Case 's-null'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
-            $global:QaSigner = $null
+            $global:TestSigner = $null
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($r.Error -like 'Signature check failed*') "unexpected: $($r.Error)"
         }
@@ -660,7 +709,7 @@ Describe 'Invoke-ScriptSigning' {
         It 'throws when signing throws' {
             $case = New-Case 's-throw'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
-            $global:QaSignThrows = $true
+            $global:TestSignThrows = $true
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($r.Error -like '*mock sign failure*') "unexpected: $($r.Error)"
         }
@@ -672,17 +721,17 @@ Describe 'Invoke-ScriptSigning' {
             $src = Join-Path $case 'src'
             [void](Write-Fixture $src 'a.ps1')
             [void](Write-Fixture $src 'b.ps1')
-            $global:QaSignThrows = $true
+            $global:TestSignThrows = $true
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($null -ne $r.Error) 'the run should have failed'
             Assert-That (-not (Test-Path -LiteralPath (Join-Path $case 'out\signing-report.json'))) 'a failed run wrote a report'
             Assert-That (Test-Path -LiteralPath (Join-Path $case 'out\signed')) 'the partial signed folder was deleted'
             Assert-That (@(Get-ChildItem -LiteralPath (Join-Path $case 'out\signed') -Recurse -File).Count -ge 1) 'the partial copies were deleted'
-            Assert-That ((Test-Called 'remove:*') -eq 1) ('more than the certificate was removed: ' + ($global:QaCalls -join ','))
+            Assert-That ((Test-Called 'remove:*') -eq 1) ('more than the certificate was removed: ' + ($global:TestCalls -join ','))
         }
 
         It 'does not write the report when certificate cleanup fails after good signing' {
-            $global:QaRemoveThrows = $true
+            $global:TestRemoveThrows = $true
             $case = New-Case 'x-cleanupreport'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
             $r = Invoke-Tool (& $okParams $case @{})
@@ -696,58 +745,58 @@ Describe 'Invoke-ScriptSigning' {
             $case = New-Case 'c-ok'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
             [void](Invoke-Tool (& $okParams $case @{}))
-            $t = $global:QaCert.Thumbprint
-            Assert-That ((Test-Called "remove:Cert:\CurrentUser\My\$t") -eq 1) ('calls: ' + ($global:QaCalls -join ','))
-            Assert-That ((Test-Called "deletekey:Cert:\CurrentUser\My\$t") -eq 1) ('-DeleteKey missing: ' + ($global:QaCalls -join ','))
-            Assert-That ((Test-Called 'remove:*') -eq 1) ('something else was removed: ' + ($global:QaCalls -join ','))
+            $t = $global:TestCert.Thumbprint
+            Assert-That ((Test-Called "remove:Cert:\CurrentUser\My\$t") -eq 1) ('calls: ' + ($global:TestCalls -join ','))
+            Assert-That ((Test-Called "deletekey:Cert:\CurrentUser\My\$t") -eq 1) ('-DeleteKey missing: ' + ($global:TestCalls -join ','))
+            Assert-That ((Test-Called 'remove:*') -eq 1) ('something else was removed: ' + ($global:TestCalls -join ','))
         }
 
         It 'removes the throwaway certificate when signing fails' {
             $case = New-Case 'c-fail'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
-            $global:QaSignThrows = $true
+            $global:TestSignThrows = $true
             [void](Invoke-Tool (& $okParams $case @{}))
-            $t = $global:QaCert.Thumbprint
-            Assert-That ((Test-Called "deletekey:Cert:\CurrentUser\My\$t") -eq 1) ('calls: ' + ($global:QaCalls -join ','))
+            $t = $global:TestCert.Thumbprint
+            Assert-That ((Test-Called "deletekey:Cert:\CurrentUser\My\$t") -eq 1) ('calls: ' + ($global:TestCalls -join ','))
         }
 
         It 'removes the throwaway certificate when verification fails' {
             $case = New-Case 'c-verify'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
-            $global:QaStatus = 'HashMismatch'
+            $global:TestStatus = 'HashMismatch'
             [void](Invoke-Tool (& $okParams $case @{}))
-            $t = $global:QaCert.Thumbprint
-            Assert-That ((Test-Called "deletekey:Cert:\CurrentUser\My\$t") -eq 1) ('calls: ' + ($global:QaCalls -join ','))
+            $t = $global:TestCert.Thumbprint
+            Assert-That ((Test-Called "deletekey:Cert:\CurrentUser\My\$t") -eq 1) ('calls: ' + ($global:TestCalls -join ','))
         }
 
         It 'does nothing in finally when certificate creation itself fails' {
             $case = New-Case 'c-nocert'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
-            $global:QaCert = $null
+            $global:TestCert = $null
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ((Test-Called 'remove:*') -eq 0) 'removal attempted with no certificate'
         }
 
         It 'reports a cleanup failure loudly: warns with the thumbprint and fails an otherwise good run' {
-            $global:QaRemoveThrows = $true
+            $global:TestRemoveThrows = $true
             $case = New-Case 'c-loud'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
             $r = Invoke-Tool (& $okParams $case @{})
-            $t = $global:QaCert.Thumbprint
+            $t = $global:TestCert.Thumbprint
             Assert-That ($null -ne $r.Error -and $r.Error -like '*cleanup failed*') "a failed removal did not fail the run: error=$($r.Error)"
             Assert-That ($r.Error -like "*$t*") 'the error does not name the thumbprint'
-            $w = @($global:QaWarnings) -join '|'
+            $w = @($global:TestWarnings) -join '|'
             Assert-That ($w -like "*$t*" -and $w -like '*CLEANUP FAILED*') "warning does not name the thumbprint: $w"
         }
 
         It 'keeps the original error when signing fails and cleanup fails too' {
-            $global:QaRemoveThrows = $true
-            $global:QaSignThrows = $true
+            $global:TestRemoveThrows = $true
+            $global:TestSignThrows = $true
             $case = New-Case 'c-both'
             [void](Write-Fixture (Join-Path $case 'src') 'a.ps1')
             $r = Invoke-Tool (& $okParams $case @{})
             Assert-That ($r.Error -like '*mock sign failure*') "the original error was replaced: $($r.Error)"
-            Assert-That (@($global:QaWarnings | Where-Object { $_ -like '*CLEANUP FAILED*' }).Count -eq 1) 'the failed cleanup was not warned about'
+            Assert-That (@($global:TestWarnings | Where-Object { $_ -like '*CLEANUP FAILED*' }).Count -eq 1) 'the failed cleanup was not warned about'
         }
     }
 }
