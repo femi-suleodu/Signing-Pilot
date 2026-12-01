@@ -306,6 +306,34 @@ Describe 'Submit-SigningRequest' {
         }
     }
 
+    It 'refuses a catalog entry that has no origin before anything is written, so the scripts folder is unchanged' {
+        $case = New-Case 's-noorigin'
+        $scriptsDir = Join-Path $case 'scripts'
+        [void](Write-RawFile (Join-Path $scriptsDir 'Old.ps1') 'Write-Output 0')
+        [void](Write-RawFile (Join-Path $scriptsDir 'catalog.json') '{ "schemaVersion": 1, "scripts": [ { "path": "Old.ps1", "owner": "SecOps", "revision": 1, "requestId": "REQ1", "purpose": "Old" } ] }')
+        [void](Write-RawFile (Join-Path $scriptsDir 'INVENTORY.md') "# Signed Script Inventory`r`n")
+        $snap = { @(Get-ChildItem -LiteralPath $scriptsDir -Recurse -File | Sort-Object FullName | ForEach-Object { $_.Name + ':' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }) -join '|' }
+        $before = & $snap
+        $inFile = Write-RawFile (Join-Path $case 'in\New.ps1') 'Write-Output 1'
+        $r = Invoke-Submit @{ InputFile = $inFile; ScriptsRoot = $scriptsDir; Owner = 'SecOps'; RequestId = 'REQ2'; Purpose = 'New' }
+        Assert-That ($r.Error -like '*entry 1*origin*fix it first*') "a catalog entry without origin was accepted or gave: $($r.Error)"
+        Assert-That ((& $snap) -eq $before) 'the scripts folder changed: a script, catalog.json or INVENTORY.md was written'
+    }
+
+    It 'builds catalog.json and INVENTORY.md before it writes anything, and writes the script, the catalog and the inventory in that order' {
+        $tok = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($toolPath, [ref]$tok, [ref]$errs)
+        $calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Static -and ([string]$n.Member.Value) -match '^Write(AllText|AllBytes)$' }, $true))
+        $firstWrite = ($calls | ForEach-Object { $_.Extent.StartOffset } | Measure-Object -Minimum).Minimum
+        $text = [IO.File]::ReadAllText($toolPath)
+        $jsonAt = $text.IndexOf('ConvertTo-Json -Depth 5')
+        $mdAt = $text.LastIndexOf('$mdLines += ')
+        Assert-That ($calls.Count -ge 3 -and $jsonAt -gt 0 -and $mdAt -gt 0) 'the writes or the build steps could not be found'
+        Assert-That ($jsonAt -lt $firstWrite -and $mdAt -lt $firstWrite) 'catalog.json or INVENTORY.md is built after the first write, so a failure there can leave staging half done'
+        $order = @($calls | Sort-Object { $_.Extent.StartOffset } | ForEach-Object { $_.Extent.Text })
+        Assert-That ($order[0] -like '*$destPath*' -and $order[1] -like '*$catalogPath*' -and $order[2] -like '*$inventoryMdPath*') "the write order changed: $($order -join ' / ')"
+    }
+
     It 'keeps a non-ASCII owner unchanged in catalog.json and INVENTORY.md when a second script is staged' {
         $case = New-Case 's-utf8'
         $scriptsDir = Join-Path $case 'scripts'

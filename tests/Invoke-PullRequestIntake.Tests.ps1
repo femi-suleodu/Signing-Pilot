@@ -150,7 +150,7 @@ Describe 'Invoke-PullRequestIntake' {
     It 'shows the next revision from the committed catalog' {
         $repo = New-Repo 'rev'
         Write-RepoFile $repo 'scripts/Sync.ps1' 'Write-Output 2'
-        Write-RepoFile $repo 'scripts/catalog.json' '{ "schemaVersion": 1, "scripts": [ { "path": "Sync.ps1", "revision": 4 } ] }'
+        Write-RepoFile $repo 'scripts/catalog.json' '{ "schemaVersion": 1, "scripts": [ { "path": "Sync.ps1", "origin": "Internal", "vendorApp": "", "owner": "Tech Services", "revision": 4, "requestId": "REQ1", "purpose": "Sync" } ] }'
         $before = Get-TreeHash $repo
         $r = Invoke-Intake $repo @('scripts/Sync.ps1') (New-Body)
         Assert-That ($null -eq $r.Error) "error: $($r.Error)"
@@ -514,8 +514,19 @@ Describe 'Invoke-PullRequestIntake' {
             'scripts not a list'  = ('{ "scripts": "' + $secret + '" }')
             'entry not an object' = ('{ "scripts": [ "' + $secret + '" ] }')
             'entry without path'  = ('{ "scripts": [ { "owner": "' + $secret + '" } ] }')
-            'revision not a number' = ('{ "scripts": [ { "path": "A.ps1", "revision": "' + $secret + '" } ] }')
+            'revision not a number' = ('{ "scripts": [ { "path": "A.ps1", "origin": "Internal", "owner": "T", "requestId": "R", "purpose": "P", "revision": "' + $secret + '" } ] }')
+            'only a path'         = '{ "scripts": [ { "path": "B.ps1" } ] }'
+            'origin not Internal or Vendor' = ('{ "scripts": [ { "path": "A.ps1", "origin": "' + $secret + '", "owner": "T", "requestId": "R", "purpose": "P", "revision": 1 } ] }')
+            'Vendor without vendorApp' = '{ "scripts": [ { "path": "A.ps1", "origin": "Vendor", "owner": "T", "requestId": "R", "purpose": "P", "revision": 1 } ] }'
+            'pipe in owner'       = ('{ "scripts": [ { "path": "A.ps1", "origin": "Internal", "owner": "a | ' + $secret + '", "requestId": "R", "purpose": "P", "revision": 1 } ] }')
+            'owner not text'      = '{ "scripts": [ { "path": "A.ps1", "origin": "Internal", "owner": 5, "requestId": "R", "purpose": "P", "revision": 1 } ] }'
             'empty file'          = ''
+        }
+        # Each field the staging tool reads, left out of an otherwise complete entry.
+        foreach ($field in @('path', 'origin', 'owner', 'revision', 'requestId', 'purpose')) {
+            $entry = [ordered]@{ path = 'A.ps1'; origin = 'Internal'; vendorApp = ''; owner = ('Team ' + $secret); revision = 2; requestId = 'REQ1'; purpose = 'Runs a job' }
+            $entry.Remove($field)
+            $bad["no $field"] = '{ "schemaVersion": 1, "scripts": [ ' + ([pscustomobject]$entry | ConvertTo-Json -Compress) + ' ] }'
         }
         foreach ($k in $bad.Keys) {
             $repo = New-Repo 'catalog-bad'
@@ -529,15 +540,42 @@ Describe 'Invoke-PullRequestIntake' {
         Assert-That ($null -ne $missing.Error -and $missing.Error -like '*does not exist*') "a listed catalog.json that is not in the checkout passed or gave: $($missing.Error)"
     }
 
-    It 'passes a pull request that changes only catalog.json to a catalog Submit-SigningRequest can read' {
+    It 'passes a catalog-only change that Submit-SigningRequest can then stage on top of, with a correct INVENTORY.md' {
         $repo = New-Repo 'catalog-good'
         $owner = 'Caf' + [char]0xE9 + ' team'
-        Write-RepoFile $repo 'scripts/catalog.json' ('{ "schemaVersion": 1, "scripts": [ { "path": "Team/A.ps1", "owner": "' + $owner + '", "revision": 2 }, { "path": "B.ps1" } ] }')
+        $catalog = '{ "schemaVersion": 1, "scripts": [ ' +
+            '{ "path": "Team/A.ps1", "origin": "Vendor", "vendorApp": "AcmeTool 4.2", "owner": "' + $owner + '", "revision": 2, "requestId": "REQ7", "purpose": "Installs the agent" }, ' +
+            '{ "path": "B.ps1", "origin": "Internal", "owner": "SecOps", "revision": 1, "requestId": "PR-3", "purpose": "Collects logs", "sourceSha256": "AB", "updatedUtc": "2026-11-30T10:00:00Z" } ] }'
+        Write-RepoFile $repo 'scripts/catalog.json' $catalog
         $r = Invoke-Intake $repo @('scripts/catalog.json') (New-Body)
         Assert-That ($null -eq $r.Error) "a valid catalog was refused: $($r.Error)"
         Assert-That ($r.Summary -like '*Result: passed*') "summary: $($r.Summary)"
         $raw = Invoke-Intake $repo @() (New-Body) 12 @(":100644 100644 $(('a' * 40) + ' ' + ('b' * 40)) M`tscripts/catalog.json")
         Assert-That ($null -eq $raw.Error) "a valid catalog from the git list was refused: $($raw.Error)"
+
+        # What the intake accepts, the staging tool must be able to build on.
+        $submitPath = Join-Path (Split-Path -Parent $toolPath) 'Submit-SigningRequest.ps1'
+        $in = Join-Path $repo 'in\C.ps1'
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $in))
+        [IO.File]::WriteAllText($in, 'Write-Output 3')
+        $err = $null
+        try { [void](& $submitPath -InputFile $in -ScriptsRoot (Join-Path $repo 'scripts') -Owner 'Tech Services' -RequestId 'REQ9' -Purpose 'Third script' -WarningAction SilentlyContinue) }
+        catch { $err = $_.Exception.Message }
+        Assert-That ($null -eq $err) "staging on top of an accepted catalog failed: $err"
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $inv = [IO.File]::ReadAllText((Join-Path $repo 'scripts\INVENTORY.md'), $utf8)
+        $bt = [string][char]96
+        foreach ($row in @(
+                ('| ' + $bt + 'Team/A.ps1' + $bt + ' | Vendor (AcmeTool 4.2) | ' + $owner + ' | 2 | REQ7 | Installs the agent |'),
+                ('| ' + $bt + 'B.ps1' + $bt + ' | Internal | SecOps | 1 | PR-3 | Collects logs |'),
+                ('| ' + $bt + 'C.ps1' + $bt + ' | Internal | Tech Services | 1 | REQ9 | Third script |'))) {
+            Assert-That ($inv.Contains($row)) "INVENTORY.md lacks the row '$row': $inv"
+        }
+        $after = [IO.File]::ReadAllText((Join-Path $repo 'scripts\catalog.json'), $utf8) | ConvertFrom-Json
+        Assert-That (@($after.scripts).Count -eq 3) "expected 3 catalog entries, got $(@($after.scripts).Count)"
+        $check = $null
+        try { [void](& (Join-Path (Split-Path -Parent $toolPath) 'Read-SigningCatalog.ps1') -Path (Join-Path $repo 'scripts\catalog.json')) } catch { $check = $_.Exception.Message }
+        Assert-That ($null -eq $check) "the catalog the staging tool wrote is not accepted by the reader: $check"
     }
 
     It 'rejects a pull request number below 1' {

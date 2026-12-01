@@ -14,8 +14,8 @@ team, an optional vendor product and version, one line on what the script does, 
 confirmation box. All of them are required when a script, scripts\catalog.json or scripts\INVENTORY.md changed,
 and when anything under the scripts folder is deleted. A changed catalog.json is read with
 tools\Read-SigningCatalog.ps1, the same reader Submit-SigningRequest.ps1 uses, and fails the check when that
-tool could not use it after the merge (not JSON, no scripts list, or an entry without a path). The message
-never quotes the file.
+tool could not use it after the merge (not JSON, no scripts list, or an entry missing a field the staging
+tool reads; tools\Read-SigningCatalog.ps1 lists them). The message never quotes the file.
 The request ID is the pull request number (PR-12 for pull request 12). Before the description is read, HTML
 comments, HTML tags (including attributes that run over several lines), code blocks, indented lines and
 <details> sections are removed, because GitHub does not show them as text, and only the first 16 KB is read.

@@ -34,7 +34,10 @@ example) is refused, and the file must read as XML from its bytes, the way a loa
 staging, the staged copy is read back from disk before catalog.json and INVENTORY.md are updated.
 
 catalog.json is read with tools\Read-SigningCatalog.ps1, the same reader the pull request check uses. It reads
-the file as UTF-8, so a non-ASCII owner or purpose survives the next staging on Windows PowerShell 5.1.
+the file as UTF-8, so a non-ASCII owner or purpose survives the next staging on Windows PowerShell 5.1, and it
+refuses an entry that lacks a field this tool reads. The staged file, the new catalog.json and INVENTORY.md
+are all built before the first write, so a failure while building them leaves nothing changed. Then the
+script is written and read back, and only after that are catalog.json and INVENTORY.md written.
 
 Use -WhatIf to validate a submitted file without writing anything on disk. Existing staged files are
 never overwritten unless -AllowOverwrite is given, which increments the script's revision counter.
@@ -374,12 +377,23 @@ if ($InPlace -and $needsBom) {
     }
 }
 
+# The exact bytes a staging run writes. They are built once, so the XML check, the hash in the catalog and the
+# file on disk all come from the same bytes, and the hash is known before anything is written.
+$stagedBytes = $null
+if (-not $InPlace) {
+    $stageEncoding = New-Object System.Text.UTF8Encoding($needsBom)
+    $preamble = $stageEncoding.GetPreamble()
+    $content = $stageEncoding.GetBytes($normalized)
+    $stagedBytes = New-Object byte[] ($preamble.Length + $content.Length)
+    [Array]::Copy($preamble, 0, $stagedBytes, 0, $preamble.Length)
+    [Array]::Copy($content, 0, $stagedBytes, $preamble.Length, $content.Length)
+}
+
 # A .ps1xml is also read the way a loader reads it from disk: in a pull request the file itself, otherwise the
 # exact bytes that staging is about to write. Parsing the decoded text above does not catch a mismatch between
 # the bytes and the encoding they declare.
 if ($ext -eq '.ps1xml') {
-    $stageEncoding = New-Object System.Text.UTF8Encoding($needsBom)
-    $xmlBytes = if ($InPlace) { [IO.File]::ReadAllBytes($srcItem.FullName) } else { [byte[]]($stageEncoding.GetPreamble() + $stageEncoding.GetBytes($normalized)) }
+    $xmlBytes = if ($InPlace) { [IO.File]::ReadAllBytes($srcItem.FullName) } else { $stagedBytes }
     if (-not (Test-XmlBytesLoad $xmlBytes)) {
         throw "$leaf does not read as XML from its bytes. Check that the encoding named in its first line matches how the file is saved (UTF-8)."
     }
@@ -404,11 +418,11 @@ $existing = @()
 $priorRevision = 0
 if (Test-Path -LiteralPath $catalogPath) {
     # The same reader as the pull request check: it reads the file as UTF-8 and throws on a catalog this tool
-    # cannot use (not JSON, no scripts list, an entry without a path), without quoting the file.
+    # cannot use (not JSON, no scripts list, an entry missing a field this tool reads), without quoting the file.
     $catObj = & (Join-Path $PSScriptRoot 'Read-SigningCatalog.ps1') -Path $catalogPath
     foreach ($item in @($catObj.scripts)) {
         if (([string]$item.path) -eq $relNorm) {
-            if ($null -ne $item.PSObject.Properties['revision']) { $priorRevision = [int]$item.revision } else { $priorRevision = 1 }
+            $priorRevision = [int]$item.revision
         }
         else {
             $existing += $item
@@ -433,27 +447,11 @@ if ($InPlace) {
     }
 }
 
-if (-not $PSCmdlet.ShouldProcess($relNorm, "Stage into $rootFull and update catalog.json and INVENTORY.md")) {
-    return [pscustomobject]@{
-        RelativePath         = $relNorm
-        DestinationPath      = $destPath
-        CatalogPath          = $catalogPath
-        InventoryPath        = $inventoryMdPath
-        Origin               = $Origin
-        NeedsUtf8Bom         = $needsBom
-        StrippedOldSignature = $stripped
-        Warnings             = @($warnings)
-        Staged               = $false
-    }
-}
-
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destPath) | Out-Null
-[IO.File]::WriteAllText($destPath, $normalized, (New-Object System.Text.UTF8Encoding($needsBom)))
-# Read the staged .ps1xml back from disk before anything is recorded as staged.
-if ($ext -eq '.ps1xml' -and -not (Test-XmlBytesLoad ([IO.File]::ReadAllBytes($destPath)))) {
-    throw "The staged copy of $relNorm does not read as XML from disk, so catalog.json and INVENTORY.md were not updated. Remove the staged file and check its encoding."
-}
-$sha = (Get-FileHash -LiteralPath $destPath -Algorithm SHA256).Hash
+# Build everything that will be written before the first write, so a failure here leaves nothing changed.
+# The hash is of the exact bytes written below.
+$hasher = [System.Security.Cryptography.SHA256]::Create()
+try { $sha = ([BitConverter]::ToString($hasher.ComputeHash($stagedBytes))) -replace '-', '' }
+finally { $hasher.Dispose() }
 
 $nowUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
@@ -473,7 +471,6 @@ $catalogJson = [pscustomobject][ordered]@{
     schemaVersion = 1
     scripts       = @($updatedEntries)
 } | ConvertTo-Json -Depth 5
-[IO.File]::WriteAllText($catalogPath, $catalogJson, (New-Object System.Text.UTF8Encoding($false)))
 
 $mdLines = @(
     '# Signed Script Inventory',
@@ -487,7 +484,33 @@ foreach ($entry in $updatedEntries) {
     $origLabel = if ($entry.origin -eq 'Vendor' -and ([string]$entry.vendorApp).Length -gt 0) { "Vendor ($($entry.vendorApp))" } else { [string]$entry.origin }
     $mdLines += "| ``$($entry.path)`` | $origLabel | $($entry.owner) | $($entry.revision) | $($entry.requestId) | $($entry.purpose) |"
 }
-[IO.File]::WriteAllText($inventoryMdPath, (($mdLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+$inventoryText = ($mdLines -join "`r`n") + "`r`n"
+
+if (-not $PSCmdlet.ShouldProcess($relNorm, "Stage into $rootFull and update catalog.json and INVENTORY.md")) {
+    return [pscustomobject]@{
+        RelativePath         = $relNorm
+        DestinationPath      = $destPath
+        CatalogPath          = $catalogPath
+        InventoryPath        = $inventoryMdPath
+        Origin               = $Origin
+        NeedsUtf8Bom         = $needsBom
+        StrippedOldSignature = $stripped
+        Warnings             = @($warnings)
+        Staged               = $false
+    }
+}
+
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destPath) | Out-Null
+[IO.File]::WriteAllBytes($destPath, $stagedBytes)
+# Read the staged file back from disk before anything is recorded as staged.
+if ((Get-FileHash -LiteralPath $destPath -Algorithm SHA256).Hash -ne $sha) {
+    throw "The staged copy of $relNorm does not match the bytes that were written, so catalog.json and INVENTORY.md were not updated. Stage it again."
+}
+if ($ext -eq '.ps1xml' -and -not (Test-XmlBytesLoad ([IO.File]::ReadAllBytes($destPath)))) {
+    throw "The staged copy of $relNorm does not read as XML from disk, so catalog.json and INVENTORY.md were not updated. Remove the staged file and check its encoding."
+}
+[IO.File]::WriteAllText($catalogPath, $catalogJson, (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($inventoryMdPath, $inventoryText, (New-Object System.Text.UTF8Encoding($false)))
 
 [pscustomobject]@{
     RelativePath         = $relNorm
