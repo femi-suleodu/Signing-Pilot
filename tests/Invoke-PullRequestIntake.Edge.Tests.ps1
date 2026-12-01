@@ -135,6 +135,11 @@ Describe 'Pull request intake: edge cases' {
         Write-RepoFile $repo 'scripts/Bad.ps1' 'if ($x {'
         $q = { param($s) $s -replace "'", "''" }
         $env:PR_TEST_BODY = (New-Body)
+        # GitHub Actions runs powershell steps with ErrorActionPreference set to Stop. Windows PowerShell 5.1
+        # then turns the child's error text on stderr into a terminating error here, before the exit code can
+        # be read, so the child runs under Continue and only its exit code decides.
+        $oldPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         try {
             $okCmd = "& '$(& $q $toolPath)' -RepoRoot '$(& $q $repo)' -ChangedFile 'scripts/Ok.ps1' -PullRequestNumber 5 -PullRequestBody `$env:PR_TEST_BODY"
             $badCmd = "& '$(& $q $toolPath)' -RepoRoot '$(& $q $repo)' -ChangedFile 'scripts/Ok.ps1','scripts/Bad.ps1' -PullRequestNumber 5 -PullRequestBody `$env:PR_TEST_BODY"
@@ -146,7 +151,10 @@ Describe 'Pull request intake: edge cases' {
             & $hostExe -NoProfile -NonInteractive -Command $zeroCmd *> $null
             $zero = $LASTEXITCODE
         }
-        finally { Remove-Item Env:\PR_TEST_BODY -ErrorAction SilentlyContinue }
+        finally {
+            $ErrorActionPreference = $oldPref
+            Remove-Item Env:\PR_TEST_BODY -ErrorAction SilentlyContinue
+        }
         Assert-That ($ok -eq 0) "pass exit code was $ok"
         Assert-That ($bad -eq 1) "failure exit code was $bad"
         Assert-That ($zero -ne 0) "pull request number 0 exit code was $zero"

@@ -466,7 +466,10 @@ Describe 'Invoke-PullRequestIntake' {
         $outside = Join-Path $repo 'outside'
         Write-RepoFile $repo 'outside/J.ps1' 'Write-Output 1'
         $link = Join-Path $repo 'scripts\Linked'
+        $oldPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         & cmd.exe /c mklink /J $link $outside *> $null
+        $ErrorActionPreference = $oldPref
         if (-not (Test-Path -LiteralPath $link)) { return }
         try {
             $r = Invoke-Intake $repo @('scripts/Linked/J.ps1') (New-Body)
