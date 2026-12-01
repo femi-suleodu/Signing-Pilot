@@ -173,6 +173,22 @@ Describe 'Pull request intake: edge cases' {
         Assert-That ($r.Summary -notlike "*$token*") 'the token is in the job summary'
     }
 
+    It 'does not quote a value the secret patterns miss from a syntax or XML error into the log or the summary' {
+        $repo = New-Repo 'quote'
+        $value = 'NotCaughtValue987'
+        Write-RepoFile $repo 'scripts/S.ps1' ('$x = 1 ' + $value)
+        Write-RepoFile $repo 'scripts/T.ps1xml' ('<Types><' + $value + '></Types>')
+        $summary = Join-Path $repo 'summary.md'
+        $err = $null; $out = @()
+        try { $out = @(& $toolPath -RepoRoot $repo -ChangedFile @('scripts/S.ps1', 'scripts/T.ps1xml') -PullRequestNumber 12 -PullRequestBody (New-Body) -SummaryPath $summary 3>&1 4>&1 5>&1 6>&1) }
+        catch { $err = $_.Exception.Message }
+        $sum = if (Test-Path -LiteralPath $summary) { [IO.File]::ReadAllText($summary) } else { '' }
+        Assert-That ($null -ne $err -and $err -like '*S.ps1*syntax error*line 1, column*' -and $err -like '*T.ps1xml*XML parse failed*line 1, position*') "both files were not reported with a position: $err"
+        Assert-That ($err -notlike "*$value*") "the value is in the thrown error (job log): $err"
+        Assert-That ($sum -notlike "*$value*") 'the value is in the job summary'
+        Assert-That ((($out | ForEach-Object { [string]$_ }) -join "`n") -notlike "*$value*") 'the value is in the output streams'
+    }
+
     It 'does not put an absolute path from the runner in the log or the summary' {
         $repo = New-Repo 'abs'
         [void][IO.Directory]::CreateDirectory((Join-Path $repo 'scripts\Weird.ps1'))

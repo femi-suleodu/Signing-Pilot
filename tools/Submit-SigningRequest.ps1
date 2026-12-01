@@ -29,6 +29,13 @@ from text, an encoded command), on each of those on its own, on a download saved
 address and on turned-off TLS checks. The short lists it uses are near the top of the script. It is a hint
 for the reviewer, not a security control, and a determined author can get around it.
 
+A .ps1xml must be UTF-8 in both routes: one whose XML declaration names another encoding (utf-16, for
+example) is refused, and the file must read as XML from its bytes, the way a loader reads it from disk. When
+staging, the staged copy is read back from disk before catalog.json and INVENTORY.md are updated.
+
+catalog.json is read with tools\Read-SigningCatalog.ps1, the same reader the pull request check uses. It reads
+the file as UTF-8, so a non-ASCII owner or purpose survives the next staging on Windows PowerShell 5.1.
+
 Use -WhatIf to validate a submitted file without writing anything on disk. Existing staged files are
 never overwritten unless -AllowOverwrite is given, which increments the script's revision counter.
 
@@ -137,6 +144,23 @@ function Test-EncodedFlag {
     param([string]$Flag)
     $f = $Flag.TrimStart('-', '/').ToLowerInvariant()
     ($f.Length -gt 0) -and (('encodedcommand'.StartsWith($f)) -or ($f -eq 'ec'))
+}
+
+function Test-XmlBytesLoad {
+    # Reads XML from bytes the way a loader reading the file from disk does: the byte order mark and the
+    # encoding in the XML declaration decide how the bytes are decoded. True when the whole document reads.
+    param([byte[]]$Bytes)
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Ignore
+    $settings.XmlResolver = $null
+    $stream = New-Object System.IO.MemoryStream -ArgumentList (, $Bytes)
+    try {
+        $reader = [System.Xml.XmlReader]::Create($stream, $settings)
+        try { while ($reader.Read()) { } } finally { $reader.Close() }
+        $true
+    }
+    catch { $false }
+    finally { $stream.Dispose() }
 }
 
 function Get-WebAdvice {
@@ -307,8 +331,23 @@ foreach ($rule in $SecretPatterns) {
 
 $ast = $null
 if ($ext -eq '.ps1xml') {
+    # The file is checked and staged as UTF-8, and .gitattributes converts its line endings as text, which only
+    # works for UTF-8. A declaration naming another encoding (utf-16, for example) would no longer match the
+    # bytes, and a loader reading the file from disk would fail. So it is refused, in both routes.
+    $decl = [regex]::Match($normalized, '\A<\?xml[^>]*?\bencoding\s*=\s*["''](?<e>[^"'']*)["'']')
+    if ($decl.Success -and $decl.Groups['e'].Value -notmatch '\A(?i:utf-?8)\z') {
+        throw "$leaf declares an XML encoding other than UTF-8. Save it as UTF-8 (with a byte order mark if it has non-ASCII text) and set encoding=`"utf-8`" in its first line, or remove the encoding attribute."
+    }
+    # The secret check above only knows a few patterns. An XML or parser message can quote the whole file or the
+    # token it stopped at, and these messages reach the job log and the pull request summary, so only the file
+    # name and the position are shown.
     try { [void]([xml]$normalized) }
-    catch { throw "XML parse failed for ${leaf}: $($_.Exception.Message)" }
+    catch {
+        $xe = $_.Exception
+        while ($null -ne $xe -and $xe -isnot [System.Xml.XmlException]) { $xe = $xe.InnerException }
+        $where = if ($null -ne $xe) { " at line $($xe.LineNumber), position $($xe.LinePosition)" } else { '' }
+        throw "XML parse failed for ${leaf}${where}. The parser message is not shown because it can quote the file; open the file to see it."
+    }
 }
 else {
     $tokens = $null
@@ -316,7 +355,7 @@ else {
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($normalized, [ref]$tokens, [ref]$parseErrors)
     if ($parseErrors.Count -gt 0) {
         $first = $parseErrors[0]
-        throw "PowerShell syntax error in $leaf at line $($first.Extent.StartLineNumber): $($first.Message)"
+        throw "PowerShell syntax error in $leaf at line $($first.Extent.StartLineNumber), column $($first.Extent.StartColumnNumber). The parser message is not shown because it can quote the file; parse the file locally to see it."
     }
 }
 
@@ -332,6 +371,17 @@ if ($InPlace -and $needsBom) {
         ($head.Length -ge 2 -and (($head[0] -eq 0xFF -and $head[1] -eq 0xFE) -or ($head[0] -eq 0xFE -and $head[1] -eq 0xFF)))
     if (-not $hasBom) {
         throw "$leaf has non-ASCII text but no byte order mark. Save it as UTF-8 with BOM (in VS Code: Save with Encoding, then UTF-8 with BOM) and commit it again."
+    }
+}
+
+# A .ps1xml is also read the way a loader reads it from disk: in a pull request the file itself, otherwise the
+# exact bytes that staging is about to write. Parsing the decoded text above does not catch a mismatch between
+# the bytes and the encoding they declare.
+if ($ext -eq '.ps1xml') {
+    $stageEncoding = New-Object System.Text.UTF8Encoding($needsBom)
+    $xmlBytes = if ($InPlace) { [IO.File]::ReadAllBytes($srcItem.FullName) } else { [byte[]]($stageEncoding.GetPreamble() + $stageEncoding.GetBytes($normalized)) }
+    if (-not (Test-XmlBytesLoad $xmlBytes)) {
+        throw "$leaf does not read as XML from its bytes. Check that the encoding named in its first line matches how the file is saved (UTF-8)."
     }
 }
 
@@ -353,10 +403,9 @@ if ((-not $InPlace) -and (Test-Path -LiteralPath $destPath) -and (-not $AllowOve
 $existing = @()
 $priorRevision = 0
 if (Test-Path -LiteralPath $catalogPath) {
-    $catObj = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
-    if ($null -eq $catObj -or $null -eq $catObj.PSObject.Properties['scripts']) {
-        throw 'catalog.json has no scripts list, so the existing entries cannot be kept. Restore or fix it first.'
-    }
+    # The same reader as the pull request check: it reads the file as UTF-8 and throws on a catalog this tool
+    # cannot use (not JSON, no scripts list, an entry without a path), without quoting the file.
+    $catObj = & (Join-Path $PSScriptRoot 'Read-SigningCatalog.ps1') -Path $catalogPath
     foreach ($item in @($catObj.scripts)) {
         if (([string]$item.path) -eq $relNorm) {
             if ($null -ne $item.PSObject.Properties['revision']) { $priorRevision = [int]$item.revision } else { $priorRevision = 1 }
@@ -400,6 +449,10 @@ if (-not $PSCmdlet.ShouldProcess($relNorm, "Stage into $rootFull and update cata
 
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destPath) | Out-Null
 [IO.File]::WriteAllText($destPath, $normalized, (New-Object System.Text.UTF8Encoding($needsBom)))
+# Read the staged .ps1xml back from disk before anything is recorded as staged.
+if ($ext -eq '.ps1xml' -and -not (Test-XmlBytesLoad ([IO.File]::ReadAllBytes($destPath)))) {
+    throw "The staged copy of $relNorm does not read as XML from disk, so catalog.json and INVENTORY.md were not updated. Remove the staged file and check its encoding."
+}
 $sha = (Get-FileHash -LiteralPath $destPath -Algorithm SHA256).Hash
 
 $nowUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')

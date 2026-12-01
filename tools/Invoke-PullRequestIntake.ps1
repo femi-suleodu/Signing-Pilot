@@ -11,7 +11,11 @@ warnings about risky web requests; those never fail the check.
 
 The owner details come from the pull request description (see .github\pull_request_template.md): owning
 team, an optional vendor product and version, one line on what the script does, and the owner's tick in the
-confirmation box. All of them are required when a script, scripts\catalog.json or scripts\INVENTORY.md changed.
+confirmation box. All of them are required when a script, scripts\catalog.json or scripts\INVENTORY.md changed,
+and when anything under the scripts folder is deleted. A changed catalog.json is read with
+tools\Read-SigningCatalog.ps1, the same reader Submit-SigningRequest.ps1 uses, and fails the check when that
+tool could not use it after the merge (not JSON, no scripts list, or an entry without a path). The message
+never quotes the file.
 The request ID is the pull request number (PR-12 for pull request 12). Before the description is read, HTML
 comments, HTML tags (including attributes that run over several lines), code blocks, indented lines and
 <details> sections are removed, because GitHub does not show them as text, and only the first 16 KB is read.
@@ -19,12 +23,16 @@ The confirmation box must appear exactly once, and a placeholder such as N/A, No
 answer.
 
 The check also fails, on purpose, when the pull request does any of these, because they change what is checked
-or what is signed: touches anything under tools/, tests/ or .github/, or any .gitattributes file; adds a
-symlink (or any entry that is not a regular file) anywhere; adds a file under the scripts folder that is not a
-script (scripts\catalog.json and scripts\INVENTORY.md are the only exceptions); adds a file or folder at the
-top of the repository that is not expected there (only README.md, the scripts folder and the signing setup
-belong there); or lists a path that is not a plain path relative to the repository. A signing owner reviews
-and merges those changes.
+or what is signed: adds, changes or deletes anything under tools/, tests/ or .github/, or any .gitattributes
+file; adds a symlink (or any entry that is not a regular file) anywhere; adds a file under the scripts folder
+that is not a script (scripts\catalog.json and scripts\INVENTORY.md are the only exceptions); deletes
+scripts\catalog.json; adds, changes or deletes a file or folder at the top of the repository that is not
+expected there (only README.md, the scripts folder and the signing setup belong there); or lists a path that
+is not a plain path relative to the repository. A signing owner reviews and merges those changes.
+
+A deleted script has nothing left to check. It is listed in the summary as Deleted and needs the owner details
+above; its entry in catalog.json stays until SecOps updates the catalog, because a check that only reads cannot
+edit it.
 
 Every script is checked even when an earlier one fails, so the owner sees every problem in one run. The
 result is written as a Markdown summary to -SummaryPath when given (the job summary in GitHub Actions). If
@@ -36,11 +44,12 @@ business; that stays with the owner and the approver.
 
 .PARAMETER ChangedFile
 Paths of the files the pull request adds or changes, relative to -RepoRoot, with / or \ separators. Each is
-treated as a regular file. Use -GitRawDiff when the file modes are known.
+treated as a regular file that is still there. Use -GitRawDiff when the file modes or deletes are known.
 
 .PARAMETER GitRawDiff
-Output of: git diff --raw --no-abbrev --no-renames --diff-filter=d <base> <head>. One line per file; the new
-file mode is read from it so that a symlink is refused. Used together with -ChangedFile when both are given.
+Output of: git diff --raw --no-abbrev --no-renames <base> <head>, with no --diff-filter, so deletes are listed.
+One line per file; the new file mode is read from it so that a symlink is refused, and a line with status D is
+a delete. Used together with -ChangedFile when both are given.
 
 .PARAMETER PullRequestNumber
 The pull request number. Becomes the request ID.
@@ -186,14 +195,14 @@ $structural = @()
 $badForms = 0
 foreach ($raw in @($ChangedFile)) {
     if ([string]::IsNullOrWhiteSpace($raw)) { continue }
-    $entries += [pscustomobject]@{ Path = $raw.Trim(); Mode = '100644' }
+    $entries += [pscustomobject]@{ Path = $raw.Trim(); Mode = '100644'; Deleted = $false }
 }
 foreach ($rawLine in @($GitRawDiff)) {
     if ([string]::IsNullOrWhiteSpace($rawLine)) { continue }
     $m = [regex]::Match($rawLine, '^:(?<old>\d{6}) (?<new>\d{6}) [0-9a-f]+ [0-9a-f]+ (?<st>[A-Z])\d*\t(?<path>.+)$')
     if (-not $m.Success) { $badForms++; continue }
-    if ($m.Groups['st'].Value -eq 'D') { continue }
-    $entries += [pscustomobject]@{ Path = $m.Groups['path'].Value; Mode = $m.Groups['new'].Value }
+    # A delete is kept: removing a file from the signing setup changes it as much as editing the file does.
+    $entries += [pscustomobject]@{ Path = $m.Groups['path'].Value; Mode = $m.Groups['new'].Value; Deleted = ($m.Groups['st'].Value -eq 'D') }
 }
 if ($badForms -gt 0) { $structural += "$badForms line(s) of the change list could not be read, so the change cannot be checked." }
 
@@ -201,7 +210,9 @@ $targets = @()
 $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 $protectedHits = @()
 $strayHits = @()
+$deletedHits = @()
 $catalogTouched = $false
+$catalogChanged = $false
 $formHits = 0
 foreach ($entry in $entries) {
     $p = ($entry.Path -replace '\\', '/')
@@ -217,8 +228,9 @@ foreach ($entry in $entries) {
         $protectedHits += (Get-SafeName $p)
         continue
     }
-    # A symlink, a submodule or any other entry that is not a regular file is refused wherever it is.
-    if ($entry.Mode -ne '100644' -and $entry.Mode -ne '100755') {
+    # A symlink, a submodule or any other entry that is not a regular file is refused wherever it is. A delete
+    # leaves no entry behind, so only where it was matters.
+    if (-not $entry.Deleted -and $entry.Mode -ne '100644' -and $entry.Mode -ne '100755') {
         $structural += "$(Get-SafeName $p) is a symlink or another entry that is not a regular file. Only regular files are accepted."
         continue
     }
@@ -226,22 +238,49 @@ foreach ($entry in $entries) {
         if ($RootFiles -notcontains $lp) { $strayHits += (Get-SafeName $p) }
         continue
     }
+    $under = $lp.Substring($rootRel.Length + 1)
+    if ($entry.Deleted) {
+        # catalog.json holds every revision and owner; without it the next staging starts again from revision 1.
+        if ($under -eq 'catalog.json') {
+            $structural += "This pull request deletes $(Get-SafeName $p), which holds the revision and owner record of every script. A signing owner has to look at this."
+            continue
+        }
+        # Nothing is left to check in a deleted file, but the delete changes what is signed, so it is listed and
+        # needs the same owner details as any other change under the scripts folder. The catalog keeps its entry.
+        $deletedHits += $p
+        continue
+    }
     $ext = [IO.Path]::GetExtension($p).ToLowerInvariant()
     if ($ScriptExtensions -contains $ext) { $targets += $p; continue }
-    $under = $lp.Substring($rootRel.Length + 1)
-    if ($ScriptsFolderFiles -contains $under) { $catalogTouched = $true; continue }
+    if ($ScriptsFolderFiles -contains $under) {
+        $catalogTouched = $true
+        if ($under -eq 'catalog.json') { $catalogChanged = $true }
+        continue
+    }
     $structural += "$(Get-SafeName $p) is not a script. Only scripts, catalog.json and INVENTORY.md belong in the scripts folder."
+}
+# A changed catalog.json must still be one that Submit-SigningRequest can read after the merge. The same reader
+# checks it here, and its messages never quote the file.
+if ($catalogChanged) {
+    $catRel = $rootRel + '/catalog.json'
+    $catFull = Join-Path $scriptsFull 'catalog.json'
+    try {
+        if (-not (Test-Path -LiteralPath $catFull -PathType Leaf)) { throw 'The file does not exist in the checkout, or is not a file.' }
+        if (Test-ThroughLink -Root $repoFull -Rel $catRel) { throw 'The path goes through a symlink or junction.' }
+        [void](& (Join-Path $PSScriptRoot 'Read-SigningCatalog.ps1') -Path $catFull)
+    }
+    catch { $structural += "$(Get-SafeName $catRel): $(Get-RepoSafeMessage $_.Exception.Message)" }
 }
 if ($formHits -gt 0) { $structural += "$formHits changed path(s) are not plain paths relative to the repository (for example a leading ./, an absolute path, quotes or ..), so they cannot be checked." }
 if ($strayHits.Count -gt 0) {
     $shownStray = @($strayHits | Select-Object -First 10)
     $moreStray = if ($strayHits.Count -gt 10) { " and $($strayHits.Count - 10) more" } else { '' }
-    $structural += "This pull request adds or changes files that are not expected in this repository: $($shownStray -join ', ')$moreStray. Only README.md, the scripts folder and the signing setup belong here, so a signing owner has to look at these."
+    $structural += "This pull request adds, changes or deletes files that are not expected in this repository: $($shownStray -join ', ')$moreStray. Only README.md, the scripts folder and the signing setup belong here, so a signing owner has to look at these."
 }
 if ($protectedHits.Count -gt 0) {
     $shownHits = @($protectedHits | Select-Object -First 10)
     $more = if ($protectedHits.Count -gt 10) { " and $($protectedHits.Count - 10) more" } else { '' }
-    $structural += "This pull request changes the signing setup (tools, tests, .github or .gitattributes): $($shownHits -join ', ')$more. A signing owner has to review and merge these changes; they change what is checked or signed."
+    $structural += "This pull request changes the signing setup (tools, tests, .github or .gitattributes; a delete counts too): $($shownHits -join ', ')$more. A signing owner has to review and merge these changes; they change what is checked or signed."
 }
 
 $problems = @()
@@ -251,8 +290,9 @@ $records = @()
 $warningCount = 0
 $vendorShown = ''
 
-# A change to the catalog or the inventory needs the same owner details as a change to a script.
-$needsFields = ($targets.Count -gt 0) -or $catalogTouched
+# A change to the catalog or the inventory, or a delete under the scripts folder, needs the same owner details
+# as a change to a script.
+$needsFields = ($targets.Count -gt 0) -or $catalogTouched -or ($deletedHits.Count -gt 0)
 
 if ($needsFields) {
     # The description is typed by a person: read only what GitHub shows as text, then the labelled lines.
@@ -301,6 +341,10 @@ if ($needsFields) {
             $rows += "| ``$shown`` | Failed | $(Get-CodeSpan $msg) |"
         }
     }
+    foreach ($rel in $deletedHits) {
+        $note = if ($ScriptExtensions -contains [IO.Path]::GetExtension($rel).ToLowerInvariant()) { 'No longer signed after the merge. Its catalog entry stays until SecOps updates the catalog.' } else { 'Nothing to check in a deleted file.' }
+        $rows += "| ``$(Get-SafeName $rel)`` | Deleted | $note |"
+    }
 }
 
 $problems = @($structural) + @($fieldProblems) + @($problems)
@@ -310,7 +354,8 @@ if (-not $needsFields -and $passed) {
     $lines += 'No signable script changed in this pull request, so there was nothing to check.'
 }
 else {
-    $lines += $(if ($passed) { "Result: passed for $($targets.Count) script(s), request ID $requestId." } else { "Result: failed. Request ID $requestId." })
+    $deletedNote = if ($deletedHits.Count -gt 0) { " and $($deletedHits.Count) deleted file(s)" } else { '' }
+    $lines += $(if ($passed) { "Result: passed for $($targets.Count) script(s)$deletedNote, request ID $requestId." } else { "Result: failed. Request ID $requestId." })
     if ($PullRequestAuthor.Length -gt 0 -and $needsFields) {
         $author = [regex]::Replace($PullRequestAuthor.Trim(), '[^A-Za-z0-9\[\]-]', '?')
         if ($author.Length -gt 60) { $author = $author.Substring(0, 60) }
@@ -360,6 +405,7 @@ if (-not $passed) {
 [pscustomobject]@{
     Passed       = $true
     Checked      = $targets.Count
+    Deleted      = $deletedHits.Count
     WarningCount = $warningCount
     RequestId    = if ($targets.Count -gt 0) { $requestId } else { '' }
     Records      = @($records)

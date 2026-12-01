@@ -1,9 +1,10 @@
 # Tests for .github\workflows\sign-scripts.yml
 #
 # Written in the syntax subset that runs on Pester 3.4 and Pester 5: Describe/It, BeforeAll, and throw-based
-# checks (Assert-That). These read the workflow as text; nothing is run and no runner is involved. They only
-# guard the settings that the intake check depends on, so that a later edit cannot drop one without a test
-# failing. They do not prove the workflow works on a runner; that needs a real run.
+# checks (Assert-That). These read the workflow as text and no runner is involved. They guard the settings
+# that the intake check depends on, so that a later edit cannot drop one without a test failing. One test also
+# runs the script text of the validation step against a throwaway folder (no tool, certificate or network is
+# touched there). They do not prove the workflow works on a runner; that needs a real run.
 
 Describe 'sign-scripts workflow' {
 
@@ -23,6 +24,54 @@ Describe 'sign-scripts workflow' {
             if (-not $m.Success) { throw "job $Name not found" }
             $m.Groups['body'].Value
         }
+
+        # The script text of one step's "run: |" block, with the YAML indent removed.
+        function Get-StepRun {
+            param([string]$Name)
+            $lines = $wf -split '\r?\n'
+            $at = [array]::IndexOf($lines, "      - name: $Name")
+            if ($at -lt 0) { throw "step $Name not found" }
+            $i = $at + 1
+            while ($i -lt $lines.Count -and $lines[$i] -ne '        run: |') { $i++ }
+            $body = @()
+            for ($j = $i + 1; $j -lt $lines.Count; $j++) {
+                if ($lines[$j].Trim().Length -eq 0) { $body += ''; continue }
+                if (-not $lines[$j].StartsWith('          ')) { break }
+                $body += $lines[$j].Substring(10)
+            }
+            $body -join "`n"
+        }
+
+        $baseTemp = if ($env:PILOT_TEST_TEMP) { $env:PILOT_TEST_TEMP } else { [IO.Path]::GetTempPath() }
+        $tmpRoot = Join-Path $baseTemp ('wf-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void][IO.Directory]::CreateDirectory($tmpRoot)
+    }
+
+    AfterAll {
+        if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'fails the validation step on a syntax error or bad XML without printing the file text or an absolute path' {
+        $step = Get-StepRun 'Validate repository scripts and signing dry run'
+        Assert-That ($step -match 'ParseFile') 'the validation step no longer parses the scripts'
+        $secret = 'SuperSecretValue123'
+        $cases = @(
+            @{ File = 'scripts/Team/S.ps1'; Text = ('$x = 1 ' + $secret + '!'); Expect = '*Syntax error in scripts/Team/S.ps1 at line 1, column*' },
+            @{ File = 'scripts/Team/T.ps1xml'; Text = ('<Types><' + $secret + '></Types>'); Expect = '*XML error in scripts/Team/T.ps1xml at line 1, position*' }
+        )
+        foreach ($c in $cases) {
+            $fake = Join-Path $tmpRoot ('step-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+            $p = Join-Path $fake ($c.File -replace '/', '\')
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $p))
+            [IO.File]::WriteAllText($p, $c.Text, (New-Object System.Text.UTF8Encoding($false)))
+            $err = $null
+            Push-Location -LiteralPath $fake
+            try { & ([scriptblock]::Create($step)) | Out-Null } catch { $err = $_.Exception.Message } finally { Pop-Location }
+            Assert-That ($null -ne $err) "the step passed $($c.File)"
+            Assert-That ($err -like $c.Expect) "unexpected message for $($c.File): $err"
+            Assert-That ($err -notlike "*$secret*") "the message for $($c.File) quotes the file text: $err"
+            Assert-That ($err -notlike "*$fake*") "the message for $($c.File) holds an absolute path: $err"
+        }
     }
 
     It 'runs the intake job from a second checkout of the base commit, not from the pull request copy' {
@@ -33,9 +82,11 @@ Describe 'sign-scripts workflow' {
         Assert-That ($job -notmatch '(?m)^\s*\.\\tools\\') 'the intake job runs a tool from the pull request copy'
     }
 
-    It 'lists changed files with their modes, keeps type changes, and turns renames off' {
+    It 'lists changed files with their modes, keeps type changes and deletes, and turns renames off' {
         $job = Get-JobText 'intake'
-        Assert-That ($job -match '--diff-filter=d') 'the diff filter is not "everything except deletes"'
+        $gitLine = [regex]::Match($job, '(?m)^.*\$raw = @\(git .*$').Value
+        Assert-That ($gitLine -match 'diff --raw') "the git call that lists the changed files is gone: $gitLine"
+        Assert-That ($job -notmatch '--diff-filter') 'a diff filter drops some changes; deletes must stay in the list so a delete under tools, tests or .github is caught'
         Assert-That ($job -notmatch '--diff-filter=ACMR') 'the old filter that drops type changes is back'
         Assert-That ($job -match '--raw') 'file modes are not read, so a symlink would not be seen'
         Assert-That ($job -match '--no-renames') 'renames are not turned off'

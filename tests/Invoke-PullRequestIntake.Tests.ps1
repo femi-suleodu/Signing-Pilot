@@ -282,8 +282,8 @@ Describe 'Invoke-PullRequestIntake' {
             $outside = Invoke-Intake $repo @() '' 12 @(":000000 120000 $h A`t$where")
             Assert-That ($null -ne $outside.Error -and $outside.Error -like '*not a regular file*') "a symlink at '$where' passed or gave: $($outside.Error)"
         }
-        $deleted = Invoke-Intake $repo @() '' 12 @(":100644 000000 $h D`tscripts/Gone.ps1")
-        Assert-That ($null -eq $deleted.Error) "a delete failed: $($deleted.Error)"
+        $deleted = Invoke-Intake $repo @() (New-Body) 12 @(":100644 000000 $h D`tscripts/Gone.ps1")
+        Assert-That ($null -eq $deleted.Error) "a delete with owner details failed: $($deleted.Error)"
         $junk = Invoke-Intake $repo @() '' 12 @('not a raw line')
         Assert-That ($null -ne $junk.Error -and $junk.Error -like '*could not be read*') "an unreadable list passed or gave: $($junk.Error)"
     }
@@ -294,12 +294,14 @@ Describe 'Invoke-PullRequestIntake' {
             $r = Invoke-Intake $repo @($c) ''
             Assert-That ($null -ne $r.Error -and $r.Error -like '*is not a script*') "'$c' passed or gave: $($r.Error)"
         }
+        Write-RepoFile $repo 'scripts/catalog.json' '{ "schemaVersion": 1, "scripts": [] }'
         $r2 = Invoke-Intake $repo @('scripts/catalog.json', 'scripts/INVENTORY.md') (New-Body)
         Assert-That ($null -eq $r2.Error) "catalog files were refused: $($r2.Error)"
     }
 
     It 'asks for the same owner details when only catalog.json or INVENTORY.md changes' {
         $repo = New-Repo 'catalog'
+        Write-RepoFile $repo 'scripts/catalog.json' '{ "schemaVersion": 1, "scripts": [] }'
         foreach ($c in @('scripts/catalog.json', 'scripts/INVENTORY.md')) {
             $r = Invoke-Intake $repo @($c) ''
             Assert-That ($null -ne $r.Error -and $r.Error -like '*owning team*' -and $r.Error -like '*confirmation box*') "'$c' passed without owner details or gave: $($r.Error)"
@@ -472,6 +474,70 @@ Describe 'Invoke-PullRequestIntake' {
             Assert-That ($r.Error -notlike "*$repo*") 'the error holds the repository path'
         }
         finally { (Get-Item -LiteralPath $link -Force).Delete() }
+    }
+
+    It 'fails when the pull request deletes a file in tools, tests, .github, a .gitattributes or outside the expected paths' {
+        $repo = New-Repo 'delete-setup'
+        $h = ('a' * 40) + ' ' + ('0' * 40)
+        foreach ($c in @('tests/Workflow.Tests.ps1', 'tools/Invoke-PullRequestIntake.ps1', '.github/workflows/sign-scripts.yml', '.gitattributes', 'scripts/.gitattributes')) {
+            $r = Invoke-Intake $repo @() (New-Body) 12 @(":100644 000000 $h D`t$c")
+            Assert-That ($null -ne $r.Error -and $r.Error -like '*signing setup*') "deleting '$c' passed or gave: $($r.Error)"
+            Assert-That ($r.Summary -like '*Result: failed*') "deleting '$c' summary did not say failed"
+        }
+        $stray = Invoke-Intake $repo @() (New-Body) 12 @(":100644 000000 $h D`tdocs/Notes.md")
+        Assert-That ($null -ne $stray.Error -and $stray.Error -like '*not expected in this repository*') "deleting docs/Notes.md passed or gave: $($stray.Error)"
+        $readme = Invoke-Intake $repo @() '' 12 @(":100644 000000 $h D`tREADME.md")
+        Assert-That ($null -eq $readme.Error) "deleting README.md was refused: $($readme.Error)"
+    }
+
+    It 'lists a deleted script as Deleted, asks for the owner details, and refuses a deleted catalog.json' {
+        $repo = New-Repo 'delete-script'
+        $h = ('a' * 40) + ' ' + ('0' * 40)
+        $line = ":100644 000000 $h D`tscripts/Team/Gone.ps1"
+        $noBody = Invoke-Intake $repo @() '' 12 @($line)
+        Assert-That ($null -ne $noBody.Error -and $noBody.Error -like '*owning team*' -and $noBody.Error -like '*confirmation box*') "a script delete without owner details passed or gave: $($noBody.Error)"
+        $good = Invoke-Intake $repo @() (New-Body) 12 @($line)
+        Assert-That ($null -eq $good.Error) "a script delete with owner details was refused: $($good.Error)"
+        Assert-That ($good.Result.Deleted -eq 1 -and $good.Result.Checked -eq 0) "expected 1 deleted and 0 checked, got $($good.Result.Deleted) and $($good.Result.Checked)"
+        $bt = [string][char]96
+        Assert-That ($good.Summary.Contains('| ' + $bt + 'scripts/Team/Gone.ps1' + $bt + ' | Deleted |')) "the summary does not list the delete: $($good.Summary)"
+        Assert-That ($good.Summary -like '*1 deleted file(s)*') "the result line does not count the delete: $($good.Summary)"
+        $cat = Invoke-Intake $repo @() (New-Body) 12 @(":100644 000000 $h D`tscripts/catalog.json")
+        Assert-That ($null -ne $cat.Error -and $cat.Error -like '*deletes scripts/catalog.json*') "deleting catalog.json passed or gave: $($cat.Error)"
+    }
+
+    It 'fails a pull request that changes only catalog.json to something Submit-SigningRequest cannot read, without quoting it' {
+        $secret = 'SuperSecretValue123'
+        $bad = @{
+            'not JSON'            = ('{ "scripts": [ ' + $secret + ' ')
+            'no scripts list'     = ('{ "schemaVersion": 1, "note": "' + $secret + '" }')
+            'scripts not a list'  = ('{ "scripts": "' + $secret + '" }')
+            'entry not an object' = ('{ "scripts": [ "' + $secret + '" ] }')
+            'entry without path'  = ('{ "scripts": [ { "owner": "' + $secret + '" } ] }')
+            'revision not a number' = ('{ "scripts": [ { "path": "A.ps1", "revision": "' + $secret + '" } ] }')
+            'empty file'          = ''
+        }
+        foreach ($k in $bad.Keys) {
+            $repo = New-Repo 'catalog-bad'
+            Write-RepoFile $repo 'scripts/catalog.json' $bad[$k]
+            $r = Invoke-Intake $repo @('scripts/catalog.json') (New-Body)
+            Assert-That ($null -ne $r.Error -and $r.Error -like '*scripts/catalog.json*' -and $r.Error -like '*catalog.json*fix it first*') "case '$k' passed or gave: $($r.Error)"
+            Assert-That ($r.Error -notlike "*$secret*" -and $r.Summary -notlike "*$secret*") "case '$k' quoted the catalog: $($r.Error)"
+            Assert-That ($r.Error -notlike "*$repo*") "case '$k' printed the repository path"
+        }
+        $missing = Invoke-Intake (New-Repo 'catalog-missing') @('scripts/catalog.json') (New-Body)
+        Assert-That ($null -ne $missing.Error -and $missing.Error -like '*does not exist*') "a listed catalog.json that is not in the checkout passed or gave: $($missing.Error)"
+    }
+
+    It 'passes a pull request that changes only catalog.json to a catalog Submit-SigningRequest can read' {
+        $repo = New-Repo 'catalog-good'
+        $owner = 'Caf' + [char]0xE9 + ' team'
+        Write-RepoFile $repo 'scripts/catalog.json' ('{ "schemaVersion": 1, "scripts": [ { "path": "Team/A.ps1", "owner": "' + $owner + '", "revision": 2 }, { "path": "B.ps1" } ] }')
+        $r = Invoke-Intake $repo @('scripts/catalog.json') (New-Body)
+        Assert-That ($null -eq $r.Error) "a valid catalog was refused: $($r.Error)"
+        Assert-That ($r.Summary -like '*Result: passed*') "summary: $($r.Summary)"
+        $raw = Invoke-Intake $repo @() (New-Body) 12 @(":100644 100644 $(('a' * 40) + ' ' + ('b' * 40)) M`tscripts/catalog.json")
+        Assert-That ($null -eq $raw.Error) "a valid catalog from the git list was refused: $($raw.Error)"
     }
 
     It 'rejects a pull request number below 1' {

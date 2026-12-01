@@ -292,6 +292,76 @@ Describe 'Submit-SigningRequest' {
         Assert-That ($r2.Error -like '*no scripts list*') "bad catalog accepted by -InPlace: $($r2.Error)"
     }
 
+    It 'refuses a catalog.json that is not JSON, or has an entry without a path, without quoting the file' {
+        $secret = 'SuperSecretValue123'
+        foreach ($text in @(('{ "scripts": [ ' + $secret), ('{ "scripts": [ { "owner": "' + $secret + '" } ] }'))) {
+            $case = New-Case 'p-catalog-bad'
+            $scriptsDir = Join-Path $case 'scripts'
+            [void](Write-RawFile (Join-Path $scriptsDir 'catalog.json') $text)
+            $inFile = Write-RawFile (Join-Path $case 'in\New.ps1') 'Write-Output 1'
+            $r = Invoke-Submit @{ InputFile = $inFile; ScriptsRoot = $scriptsDir; Owner = 'SecOps'; RequestId = 'REQ5'; Purpose = 'Test' }
+            Assert-That ($r.Error -like '*catalog.json*fix it first*') "bad catalog accepted or wrong message: $($r.Error)"
+            Assert-That ($r.Error -notlike "*$secret*") "the message quotes the catalog: $($r.Error)"
+            Assert-That (-not (Test-Path -LiteralPath (Join-Path $scriptsDir 'New.ps1'))) 'a script was staged despite the bad catalog'
+        }
+    }
+
+    It 'keeps a non-ASCII owner unchanged in catalog.json and INVENTORY.md when a second script is staged' {
+        $case = New-Case 's-utf8'
+        $scriptsDir = Join-Path $case 'scripts'
+        $owner = 'Caf' + [char]0xE9 + ' team'
+        $purpose = 'R' + [char]0xE9 + 'sum' + [char]0xE9 + ' report'
+        $in1 = Write-RawFile (Join-Path $case 'in\First.ps1') 'Write-Output 1'
+        $in2 = Write-RawFile (Join-Path $case 'in\Second.ps1') 'Write-Output 2'
+        $r1 = Invoke-Submit @{ InputFile = $in1; ScriptsRoot = $scriptsDir; Owner = $owner; RequestId = 'REQ30'; Purpose = $purpose }
+        Assert-That ($null -eq $r1.Error) "first stage failed: $($r1.Error)"
+        $r2 = Invoke-Submit @{ InputFile = $in2; ScriptsRoot = $scriptsDir; Owner = 'SecOps'; RequestId = 'REQ31'; Purpose = 'Second' }
+        Assert-That ($null -eq $r2.Error) "second stage failed: $($r2.Error)"
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $cat = [IO.File]::ReadAllText((Join-Path $scriptsDir 'catalog.json'), $utf8) | ConvertFrom-Json
+        $first = @($cat.scripts | Where-Object { $_.path -eq 'First.ps1' })
+        Assert-That ($first.Count -eq 1) 'the first entry is missing from catalog.json'
+        Assert-That ($first[0].owner -ceq $owner -and $first[0].purpose -ceq $purpose) "catalog.json changed the first entry to owner '$($first[0].owner)', purpose '$($first[0].purpose)'"
+        $inv = [IO.File]::ReadAllText((Join-Path $scriptsDir 'INVENTORY.md'), $utf8)
+        Assert-That ($inv.Contains("| ``First.ps1`` | Internal | $owner | 1 | REQ30 | $purpose |")) "INVENTORY.md changed the first entry: $inv"
+    }
+
+    It 'refuses a UTF-16 .ps1xml that declares utf-16, in both routes, and writes nothing' {
+        $case = New-Case 's-utf16'
+        $xml = "<?xml version=`"1.0`" encoding=`"utf-16`"?>`r`n<Types>`r`n  <Type><Name>System.String</Name></Type>`r`n</Types>`r`n"
+        $inFile = Join-Path $case 'in\Types.ps1xml'
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $inFile))
+        [IO.File]::WriteAllText($inFile, $xml, (New-Object System.Text.UnicodeEncoding($false, $true)))
+        $scriptsDir = Join-Path $case 'scripts'
+        $r = Invoke-Submit @{ InputFile = $inFile; ScriptsRoot = $scriptsDir; Owner = 'SecOps'; RequestId = 'REQ40'; Purpose = 'Type data' }
+        Assert-That ($r.Error -like '*encoding other than UTF-8*') "the UTF-16 .ps1xml was staged or gave: $($r.Error)"
+        Assert-That (-not (Test-Path -LiteralPath $scriptsDir)) 'something was written for a refused .ps1xml'
+        $placedDir = Join-Path $case 'repo\scripts'
+        $placed = Join-Path $placedDir 'Types.ps1xml'
+        [void][IO.Directory]::CreateDirectory($placedDir)
+        [IO.File]::WriteAllText($placed, $xml, (New-Object System.Text.UnicodeEncoding($false, $true)))
+        $rp = Invoke-Submit @{ InPlace = $true; InputFile = $placed; ScriptsRoot = $placedDir; Owner = 'SecOps'; RequestId = 'PR-40'; Purpose = 'Type data' }
+        Assert-That ($rp.Error -like '*encoding other than UTF-8*') "the UTF-16 .ps1xml passed -InPlace or gave: $($rp.Error)"
+        $mismatch = Write-RawFile (Join-Path $placedDir 'Saved8.ps1xml') $xml
+        $rm = Invoke-Submit @{ InPlace = $true; InputFile = $mismatch; ScriptsRoot = $placedDir; Owner = 'SecOps'; RequestId = 'PR-41'; Purpose = 'Type data' }
+        Assert-That ($rm.Error -like '*encoding other than UTF-8*') "a UTF-8 file that declares utf-16 passed -InPlace or gave: $($rm.Error)"
+    }
+
+    It 'stages a UTF-8 .ps1xml that reads as XML from disk, with or without a declaration' {
+        $withDecl = "<?xml version=`"1.0`" encoding=`"utf-8`"?>`n<Types>`n  <Type><Name>Caf" + [char]0xE9 + "</Name></Type>`n</Types>`n"
+        foreach ($xml in @($withDecl, '<Types><Type><Name>A</Name></Type></Types>')) {
+            $case = New-Case 's-xml-ok'
+            $inFile = Write-RawFile (Join-Path $case 'in\Types.ps1xml') $xml
+            $scriptsDir = Join-Path $case 'scripts'
+            $r = Invoke-Submit @{ InputFile = $inFile; ScriptsRoot = $scriptsDir; Owner = 'SecOps'; RequestId = 'REQ41'; Purpose = 'Type data' }
+            Assert-That ($null -eq $r.Error) "a UTF-8 .ps1xml was refused: $($r.Error)"
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.Load((Join-Path $scriptsDir 'Types.ps1xml'))
+            Assert-That ($doc.DocumentElement.Name -eq 'Types') 'the staged .ps1xml does not load from disk'
+            Assert-That (Test-Path -LiteralPath (Join-Path $scriptsDir 'catalog.json')) 'catalog.json was not written'
+        }
+    }
+
     # ---- Web request check (advisory: warns, never fails) ------------------------------------------------
 
     It 'warns, and still stages the file, on download-and-run patterns on one line or split over several' {
@@ -428,6 +498,36 @@ Describe 'Submit-SigningRequest' {
         $r = Invoke-Submit @{ InputFile = $inFile; ScriptsRoot = (Join-Path $case 'scripts'); Owner = 'SecOps'; RequestId = 'REQ11'; Purpose = 'Test' }
         Assert-That ($r.Error -like '*GitHub token*') "expected the secret check to refuse first: $($r.Error)"
         Assert-That ($r.Error -notlike "*$token*") 'the token is in the error'
+    }
+
+    It 'does not quote the file in a syntax or XML error when the secret patterns miss the value, in either route' {
+        # A value none of the secret patterns match, so the file reaches the parser.
+        $value = 'NotCaughtValue987'
+        $files = @(
+            @{ Name = 'S.ps1'; Text = ('$x = 1 ' + $value + "`r`n"); Expect = '*syntax error in S.ps1 at line 1, column*' },
+            @{ Name = 'T.ps1xml'; Text = ('<Types><' + $value + '></Types>'); Expect = '*XML parse failed for T.ps1xml at line 1, position*' }
+        )
+        foreach ($f in $files) {
+            foreach ($inPlace in @($false, $true)) {
+                $case = New-Case 's-quote'
+                $scriptsDir = Join-Path $case 'scripts'
+                if ($inPlace) {
+                    $file = Write-RawFile (Join-Path $scriptsDir $f.Name) $f.Text
+                    $p = @{ InPlace = $true; InputFile = $file; ScriptsRoot = $scriptsDir; Owner = 'SecOps'; RequestId = 'PR-50'; Purpose = 'Test' }
+                }
+                else {
+                    $file = Write-RawFile (Join-Path $case ('in\' + $f.Name)) $f.Text
+                    $p = @{ InputFile = $file; ScriptsRoot = $scriptsDir; Owner = 'SecOps'; RequestId = 'REQ50'; Purpose = 'Test' }
+                }
+                $err = $null; $out = @()
+                try { $out = @(& $toolPath @p 3>&1 4>&1 5>&1 6>&1) } catch { $err = $_.Exception.Message }
+                $route = if ($inPlace) { '-InPlace' } else { 'staging' }
+                Assert-That ($null -ne $err -and $err -like $f.Expect) "$($f.Name) by $route was accepted or gave: $err"
+                Assert-That ($err -notlike "*$value*") "$($f.Name) by $route quoted the file in the error: $err"
+                Assert-That ((($out | ForEach-Object { [string]$_ }) -join "`n") -notlike "*$value*") "$($f.Name) by $route quoted the file in its output streams"
+                Assert-That ($err -notlike "*$case*") "$($f.Name) by $route printed a full path"
+            }
+        }
     }
 
     It 'shows only the file name, not the full path, when the input file is missing or is a folder' {
