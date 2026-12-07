@@ -16,4 +16,4 @@ param()
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
-Write-Output 'Signing pilot demo: this script only writes this line.'
+Write-Output 'Signing pilot demo: this script only writes this line. Demo change.'
